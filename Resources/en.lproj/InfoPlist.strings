@@ -1,0 +1,2 @@
+"NSLocationWhenInUseUsageDescription" = "Q shows the name of your Wi-Fi network. macOS gives that name only to apps with location access. Q never reads or stores where you are.";
+"NSLocationUsageDescription" = "Q shows the name of your Wi-Fi network. macOS gives that name only to apps with location access. Q never reads or stores where you are.";

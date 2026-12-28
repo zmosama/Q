@@ -1,0 +1,117 @@
+import AppKit
+import SwiftUI
+
+final class NotchPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+    // AppKit would push the window below the menu bar
+    override func constrainFrameRect(_ r: NSRect, to screen: NSScreen?) -> NSRect { r }
+}
+
+final class FirstClickView<V: View>: NSHostingView<V> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var safeAreaInsets: NSEdgeInsets { NSEdgeInsets() }
+}
+
+@MainActor
+final class NotchController {
+    static let openSize = CGSize(width: 780, height: 820)
+    static let ear: CGFloat = 60
+
+    let model: Model
+    let panel: NotchPanel
+    var pinned = false
+    private var shrink: DispatchWorkItem?
+    private var outside: Any?
+
+    init(model: Model) {
+        self.model = model
+        panel = NotchPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 3)
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.hidesOnDeactivate = false
+        panel.isMovable = false
+        panel.appearance = NSAppearance(named: .darkAqua)
+        panel.contentView = FirstClickView(rootView: NotchView(model: model, toggle: { [weak self] in self?.toggle() }))
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.place() }
+        }
+        watchLive()
+        place()
+        panel.orderFrontRegardless()
+    }
+
+    /// The MacBook's own screen, or the main one while the lid is closed.
+    private var screen: NSScreen? { NSScreen.screens.first { $0.safeAreaInsets.top > 0 } ?? NSScreen.screens.first }
+
+    private func place() {
+        guard let s = screen else { return }
+        let f = s.frame
+        var center = f.midX
+        if let l = s.auxiliaryTopLeftArea, let r = s.auxiliaryTopRightArea, s.safeAreaInsets.top > 0 {
+            model.notch = CGSize(width: r.minX - l.maxX, height: s.safeAreaInsets.top)
+            center = (l.maxX + r.minX) / 2
+        } else {
+            model.notch = CGSize(width: 190, height: max(24, f.maxY - s.visibleFrame.maxY))
+        }
+        // The window is only as big as what it shows, so the menu bar beside the notch stays clickable.
+        var size = Self.openSize
+        if !model.expanded {
+            size = CGSize(width: model.notch.width + (model.live == nil ? 12 : Self.ear * 2 + 12), height: model.notch.height + 6)
+        }
+        panel.setFrame(NSRect(x: (center - size.width / 2).rounded(), y: f.maxY - size.height, width: size.width, height: size.height), display: true)
+    }
+
+    private func watchLive() {
+        withObservationTracking { _ = model.live == nil } onChange: { [weak self] in
+            DispatchQueue.main.async { MainActor.assumeIsolated {
+                guard let self else { return }
+                if !self.model.expanded && self.shrink == nil { self.place() }
+                self.watchLive()
+            } }
+        }
+    }
+
+    func toggle() { model.expanded ? close() : open() }
+
+    func open() {
+        shrink?.cancel(); shrink = nil
+        model.expanded = true
+        place()
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        // clicks in other apps; mouse events need no Accessibility permission
+        if outside == nil {
+            outside = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+                MainActor.assumeIsolated { if let self, !self.pinned, !self.model.holdOpen { self.close() } }
+            }
+        }
+    }
+
+    func close() {
+        guard model.expanded else { return }
+        pinned = false
+        model.expanded = false
+        if let o = outside { NSEvent.removeMonitor(o); outside = nil }
+        let w = DispatchWorkItem { [weak self] in self?.shrink = nil; self?.place() }
+        shrink = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: w)
+    }
+
+    /// A real mouse-down and mouse-up in the middle of the notch, through the window's own event path.
+    func clickNotch() {
+        let at = NSPoint(x: panel.frame.width / 2, y: panel.frame.height - model.notch.height / 2)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            if let e = NSEvent.mouseEvent(with: type, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                          windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) { panel.sendEvent(e) }
+        }
+    }
+
+    func snapshot(to url: URL) {
+        guard let v = panel.contentView, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return }
+        v.cacheDisplay(in: v.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: url)
+    }
+}
