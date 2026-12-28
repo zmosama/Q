@@ -1,119 +1,152 @@
 import Foundation
 
-/// How much of the Claude plan's limits is used. Claude Code tells this only to its status line command, so the user can
-/// let Q stand in front of that command: it notes the figures and passes everything on to the command that was there.
+/// How much of the Claude plan's limits is used, for the whole account.
 public struct ClaudeLimits: Equatable, Sendable {
     public struct Window: Equatable, Sendable {
         public var used: Double, resets: Date?
-        public init(used: Double, resets: Date?) { self.used = used; self.resets = resets }
+        public var name = ""            // a model's own weekly limit
+        public init(used: Double, resets: Date?, name: String = "") { self.used = used; self.resets = resets; self.name = name }
         /// Nothing is used once the window has started over.
         public func now(_ d: Date = Date()) -> Double { resets.map { $0 <= d } == true ? 0 : used }
     }
+    public enum Answer: Equatable, Sendable { case limits(ClaudeLimits), signedOut, noClaudeCode, failed }
     public var session: Window?, week: Window?
-    public var updated = Date.distantPast
+    public var models: [Window] = []
+    public var updated = Date()
     public init() {}
 
-    static func parse(_ d: Data) -> ClaudeLimits? {
-        guard let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
-        func w(_ k: String) -> Window? {
-            guard let x = o[k] as? [String: Any], let u = (x["used_percentage"] as? NSNumber)?.doubleValue else { return nil }
-            return Window(used: u / 100, resets: (x["resets_at"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) })
+    /// A `get_usage` answer of Claude Code: percentages from 0 to 100, times in ISO 8601.
+    static func parse(_ o: [String: Any]) -> Answer {
+        let outer = o["response"] as? [String: Any] ?? [:]
+        guard let r = outer["response"] as? [String: Any], let applies = r["rate_limits_available"] as? Bool else { return .failed }
+        guard applies else { return .signedOut }
+        guard let limits = r["rate_limits"] as? [String: Any] else { return .failed }
+        func window(_ x: Any?) -> Window? {
+            guard let x = x as? [String: Any], let u = (x["utilization"] as? NSNumber)?.doubleValue else { return nil }
+            return Window(used: u / 100, resets: (x["resets_at"] as? String).flatMap(date), name: x["display_name"] as? String ?? "")
         }
         var l = ClaudeLimits()
-        l.session = w("five_hour"); l.week = w("seven_day")
-        return l.session == nil && l.week == nil ? nil : l
+        l.session = window(limits["five_hour"]); l.week = window(limits["seven_day"])
+        l.models = (limits["model_scoped"] as? [Any] ?? []).compactMap(window)
+        return l.session == nil && l.week == nil ? .failed : .limits(l)
+    }
+
+    static func date(_ s: String) -> Date? {
+        let f = ISO8601DateFormatter()
+        if let d = f.date(from: s) { return d }
+        // the server sends six decimals, which the formatter's own option for fractions may refuse
+        return f.date(from: s.replacingOccurrences(of: #"\.\d+"#, with: "", options: .regularExpression))
     }
 }
 
-public struct ClaudeLimitsLink: Sendable {
-    public enum Failure: Error { case unreadable, unexpected }
+/// Asks the user's own Claude Code, with its own sign-in: Q never sees a password or token. The question reaches no model,
+/// so it uses nothing of the plan.
+public enum ClaudeUsage {
+    /// Where the question runs; ClaudeReader leaves sessions of this folder out.
+    static let folder = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Q")
+
+    public static var program: String? {
+        let home = NSHomeDirectory()
+        return [home + "/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude", home + "/.claude/local/claude", home + "/.npm-global/bin/claude"]
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    private static var environment: [String: String] {
+        var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("CLAUDE") && !$0.key.hasPrefix("ANTHROPIC") }
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"      // an npm install needs node
+        return env
+    }
+
+    /// Claude Code's own sign-in: it opens the browser and keeps the result itself. `done` says whether it worked.
+    /// Ending the process cancels it.
+    public static func signIn(program: String? = program, done: @escaping @Sendable (Bool) -> Void) -> Process? {
+        guard let program else { return nil }
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let p = Process(), input = Pipe()
+        p.executableURL = URL(fileURLWithPath: program)
+        p.arguments = ["auth", "login"]
+        p.currentDirectoryURL = folder
+        p.environment = environment
+        p.standardInput = input         // stays open: it also waits for a typed code
+        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+        p.terminationHandler = { q in
+            try? input.fileHandleForWriting.close()
+            done(q.terminationReason == .exit && q.terminationStatus == 0)
+        }
+        guard (try? p.run()) != nil else { return nil }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 600) { if p.isRunning { p.terminate() } }
+        return p
+    }
+
+    public static func ask(program: String? = program) -> ClaudeLimits.Answer {
+        guard let program else { return .noClaudeCode }
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let p = Process(), input = Pipe(), output = Pipe()
+        p.executableURL = URL(fileURLWithPath: program)
+        // none of the user's hooks, plugins or servers are needed for this
+        p.arguments = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
+                       "--strict-mcp-config", "--setting-sources", ""]
+        p.currentDirectoryURL = folder
+        p.environment = environment
+        p.standardInput = input; p.standardOutput = output; p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return .failed }
+        let late = DispatchWorkItem { if p.isRunning { kill(p.processIdentifier, SIGKILL) } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 20, execute: late)
+        defer { try? input.fileHandleForWriting.close(); p.waitUntilExit(); late.cancel() }
+        try? input.fileHandleForWriting.write(contentsOf: Data(#"{"type":"control_request","request_id":"q","request":{"subtype":"get_usage"}}"#.utf8 + [10]))
+        var rest = Data()
+        while case let d = output.fileHandleForReading.availableData, !d.isEmpty {
+            rest += d
+            while let nl = rest.firstIndex(of: 10) {
+                if let o = try? JSONSerialization.jsonObject(with: rest[rest.startIndex..<nl]) as? [String: Any], o["type"] as? String == "control_response" { return ClaudeLimits.parse(o) }
+                rest = Data(rest[(nl + 1)...])
+            }
+        }
+        return .failed
+    }
+}
+
+/// Q 1.1 stood in front of Claude Code's status line to learn the figures. This puts the user's own line back.
+public struct OldStatusLine: Sendable {
     let settings: URL, folder: URL
     private var script: URL { folder.appendingPathComponent("claude-statusline.sh") }
-    private var figures: URL { folder.appendingPathComponent("claude-limits.json") }
     private var before: URL { folder.appendingPathComponent("claude-statusline-before.txt") }
 
     public init(claude: URL? = nil, folder: URL? = nil) {
-        let home = URL(fileURLWithPath: NSHomeDirectory())
-        settings = (claude ?? ProcessInfo.processInfo.environment["Q_CLAUDE_HOME"].map { URL(fileURLWithPath: $0) } ?? home.appendingPathComponent(".claude"))
+        settings = (claude ?? ProcessInfo.processInfo.environment["Q_CLAUDE_HOME"].map { URL(fileURLWithPath: $0) } ?? URL(fileURLWithPath: NSHomeDirectory() + "/.claude"))
             .appendingPathComponent("settings.json").resolvingSymlinksInPath()
-        self.folder = folder ?? home.appendingPathComponent("Library/Application Support/Q")
+        self.folder = folder ?? ClaudeUsage.folder
     }
 
-    public var connected: Bool { command(try? text()) == ours }
-    public func read() -> ClaudeLimits? {
-        guard let d = try? Data(contentsOf: figures), var l = ClaudeLimits.parse(d) else { return nil }
-        l.updated = (try? FileManager.default.attributesOfItem(atPath: figures.path)[.modificationDate] as? Date) ?? .distantPast
-        return l
-    }
-
-    private var ours: String { "/bin/sh " + Self.quote(script.path) }
-    static func quote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-
-    private func text() throws -> String {
-        guard FileManager.default.fileExists(atPath: settings.path) else { return "{}\n" }
-        guard let s = try? String(contentsOf: settings, encoding: .utf8) else { throw Failure.unreadable }
-        return s
-    }
-    private func object(_ s: String) -> [String: Any]? { try? JSONSerialization.jsonObject(with: Data(s.utf8)) as? [String: Any] }
-    private func command(_ s: String?) -> String? { (s.flatMap(object)?["statusLine"] as? [String: Any])?["command"] as? String }
-
-    public func connect() throws {
-        let old = try text()
-        guard let o = object(old) else { throw Failure.unreadable }
-        let was = command(old)
-        if was == ours { return }
-        if o["statusLine"] != nil, was == nil { throw Failure.unexpected }
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let f = Self.quote(figures.path)
-        let sh = """
-        #!/bin/sh
-        # Written by Q. Notes how much of the Claude plan is used, then runs the status line that was here before.
-        input=$(cat)
-        t=\(f).$$
-        if printf '%s' "$input" | /usr/bin/plutil -extract rate_limits json -o "$t" - >/dev/null 2>&1; then mv -f "$t" \(f); else rm -f "$t"; fi
-        \(was.map { "printf '%s' \"$input\" | /bin/sh -c " + Self.quote($0) } ?? "exit 0")
-
-        """
-        try sh.write(to: script, atomically: true, encoding: .utf8)
-        try (was ?? "").write(to: before, atomically: true, encoding: .utf8)
-        try change(old, from: was, to: ours)
-    }
-
-    public func disconnect() throws {
-        let old = try text()
-        guard command(old) == ours else { return }
-        let was = (try? String(contentsOf: before, encoding: .utf8)) ?? ""
-        try change(old, from: ours, to: was.isEmpty ? nil : was)
-        for u in [script, before, figures] { try? FileManager.default.removeItem(at: u) }
-    }
-
-    /// Changes that one value in place: the rest of the user's file keeps its order and spacing. Nothing is written unless
-    /// the result reads back as the same settings with only the status line changed.
-    private func change(_ old: String, from: String?, to: String?) throws {
-        var new = old
-        if let from {
-            guard let hit = Self.spellings(from).lazy.compactMap({ old.ranges(of: $0) }).first(where: { $0.count == 1 })?.first else { throw Failure.unexpected }
-            if let to { new.replaceSubrange(hit, with: Self.json(to)) }
-            else {
-                // the whole entry was ours
-                guard let r = old.range(of: #"\s*"statusLine"\s*:\s*\{[^{}]*\}\s*,?"#, options: .regularExpression) else { throw Failure.unexpected }
+    /// Changes that one value in place: the rest of the file keeps its order and spacing. Nothing is written unless the
+    /// result reads back as the same settings with only the status line changed.
+    @discardableResult public func restore() -> Bool {
+        let ours = "/bin/sh '" + script.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        guard let was = try? String(contentsOf: before, encoding: .utf8), let old = try? String(contentsOf: settings, encoding: .utf8) else { return false }
+        if command(old) == ours {
+            var new = old
+            if was.isEmpty {
+                guard let r = old.range(of: #"\s*"statusLine"\s*:\s*\{[^{}]*\}\s*,?"#, options: .regularExpression) else { return false }
                 new.removeSubrange(r)
+            } else {
+                // the two ways a JSON file may spell a path
+                guard let hit = [json(ours), json(ours).replacingOccurrences(of: "/", with: "\\/")].map({ old.ranges(of: $0) }).first(where: { $0.count == 1 })?.first else { return false }
+                new.replaceSubrange(hit, with: json(was))
             }
-        } else if let to, let brace = old.firstIndex(of: "{") {
-            let empty = object(old)?.isEmpty != false
-            new.insert(contentsOf: "\n  \"statusLine\": { \"type\": \"command\", \"command\": \(Self.json(to)) }" + (empty ? "\n" : ","), at: old.index(after: brace))
+            guard var a = object(old), var b = object(new), command(new) == (was.isEmpty ? nil : was) else { return false }
+            a["statusLine"] = nil; b["statusLine"] = nil
+            guard NSDictionary(dictionary: a).isEqual(to: b) else { return false }
+            let mode = (try? FileManager.default.attributesOfItem(atPath: settings.path))?[.posixPermissions]
+            guard (try? new.write(to: settings, atomically: true, encoding: .utf8)) != nil else { return false }
+            if let mode { try? FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: settings.path) }
         }
-        guard var a = object(old), var b = object(new), command(new) == to else { throw Failure.unexpected }
-        a["statusLine"] = nil; b["statusLine"] = nil
-        guard NSDictionary(dictionary: a).isEqual(to: b) else { throw Failure.unexpected }
-        let mode = (try? FileManager.default.attributesOfItem(atPath: settings.path))?[.posixPermissions]
-        try new.write(to: settings, atomically: true, encoding: .utf8)
-        if let mode { try? FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: settings.path) }
+        for u in [script, before, folder.appendingPathComponent("claude-limits.json")] { try? FileManager.default.removeItem(at: u) }
+        return true
     }
 
-    /// The ways a JSON file may spell a string.
-    static func spellings(_ s: String) -> [String] { [json(s), json(s).replacingOccurrences(of: "/", with: "\\/")] }
-    static func json(_ s: String) -> String {
+    private func object(_ s: String) -> [String: Any]? { try? JSONSerialization.jsonObject(with: Data(s.utf8)) as? [String: Any] }
+    private func command(_ s: String) -> String? { (object(s)?["statusLine"] as? [String: Any])?["command"] as? String }
+    private func json(_ s: String) -> String {
         let e = JSONEncoder(); e.outputFormatting = .withoutEscapingSlashes
         return (try? e.encode(s)).map { String(decoding: $0, as: UTF8.self) } ?? "\"\""
     }

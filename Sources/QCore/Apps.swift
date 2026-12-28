@@ -34,6 +34,7 @@ public enum Apps {
             let name = (app as NSString).lastPathComponent
             return (name == "claude" ? "Claude" : name, app + ".app")   // Claude Code's own bundle
         }
+        if path.contains("/claude/versions/") { return ("Claude", "") }     // the command-line one is named after its version
         return ((path as NSString).lastPathComponent, "")
     }
 
@@ -139,7 +140,8 @@ public final class NetAppsReader: @unchecked Sendable {
             let master = ns_spawn_on_terminal("/usr/bin/nettop", &argv, &pid)
             guard master >= 0 else { return }
             child = (pid, master)
-            Thread.detachNewThread { [weak self] in Self.pump(master, pid) { self?.publish($0, from: pid) } }
+            let started = pid
+            Thread.detachNewThread { [weak self] in Self.pump(master, started) { self?.publish($0, from: started) } }
         }
     }
 

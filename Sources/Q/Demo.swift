@@ -54,7 +54,7 @@ extension Model {
                          .init(id: "2", title: "Dentist", start: now + 26 * 3600, end: now + 27 * 3600, place: "", calendar: "Personal", color: Tint.upload)]
         var l = ClaudeLimits()
         l.session = .init(used: 0.37, resets: now + 2.4 * 3600); l.week = .init(used: 0.58, resets: now + 3.2 * 86400); l.updated = now - 120
-        limits = l; limitsConnected = true
+        plan.limits = l
         claude = [ClaudeSession(id: "1", name: "Checkout page redesign", folder: "~/Projects/shop", state: .working, since: now - 95,
                                 action: Phrase("Editing", "بيعدّل ملف"), detail: "Checkout.tsx", request: "Make the checkout one step instead of three"),
                   ClaudeSession(id: "2", name: "Fix the flaky login test", folder: "~/Projects/api", state: .idle, since: now - 1500),

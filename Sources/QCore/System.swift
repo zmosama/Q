@@ -58,6 +58,7 @@ public final class SystemReader {
     }
 
     private static let host = mach_host_self()
+    private static let page = UInt64(getpagesize())
 
     private var lastCores: [(busy: UInt64, total: UInt64)] = []
 
@@ -89,7 +90,7 @@ public final class SystemReader {
         sysctlbyname("vm.swapusage", &swap, &size, nil, 0)
         s.swap = swap.xsu_used
         guard kr == KERN_SUCCESS else { return }
-        let page = UInt64(vm_kernel_page_size), purgeable = UInt64(vm.purgeable_count)
+        let page = Self.page, purgeable = UInt64(vm.purgeable_count)
         s.ramApp = (UInt64(vm.internal_page_count) - min(purgeable, UInt64(vm.internal_page_count))) * page
         s.ramWired = UInt64(vm.wire_count) * page
         s.ramCompressed = UInt64(vm.compressor_page_count) * page
@@ -130,7 +131,7 @@ public struct NetworkSample: Equatable, Sendable {
 }
 
 public final class NetworkReader {
-    private var last: (at: Date, rx: UInt64, tx: UInt64)?
+    private var last: (at: Date, ports: [String: (rx: UInt64, tx: UInt64)])?
     /// Physical bytes sent since launch: what the upload tracker checks a file's progress against.
     public private(set) var sent: UInt64 = 0
     /// Tests upload to a local server, so loopback has to count there.
@@ -176,17 +177,25 @@ public final class NetworkReader {
             }
         }
 
-        var rx: UInt64 = 0, tx: UInt64 = 0
-        for (k, v) in counters where ports[k] != nil || (countLoopback && k == "lo0") { rx += v.rx; tx += v.tx }
-        let now = Date()
-        if let l = last, rx >= l.rx, tx >= l.tx {
-            let dt = max(now.timeIntervalSince(l.at), 0.1)
-            s.down = Double(rx - l.rx) / dt
-            s.up = Double(tx - l.tx) / dt
-            sent += tx - l.tx
+        let now = Date(), counted = counters.filter { ports[$0.key] != nil || (countLoopback && $0.key == "lo0") }.mapValues { (rx: $0.rx, tx: $0.tx) }
+        if let l = last {
+            let moved = Self.moved(from: l.ports, to: counted), dt = max(now.timeIntervalSince(l.at), 0.1)
+            s.down = Double(moved.rx) / dt
+            s.up = Double(moved.tx) / dt
+            sent += moved.tx
         }
-        last = (now, rx, tx)
+        last = (now, counted)
         return s
+    }
+}
+
+extension NetworkReader {
+    /// Port by port: an adapter that was plugged in, pulled out or reset must not hide or invent traffic of the others.
+    static func moved(from old: [String: (rx: UInt64, tx: UInt64)], to new: [String: (rx: UInt64, tx: UInt64)]) -> (rx: UInt64, tx: UInt64) {
+        new.reduce(into: (rx: UInt64(0), tx: UInt64(0))) { sum, port in
+            guard let o = old[port.key], port.value.rx >= o.rx, port.value.tx >= o.tx else { return }
+            sum.rx += port.value.rx - o.rx; sum.tx += port.value.tx - o.tx
+        }
     }
 }
 

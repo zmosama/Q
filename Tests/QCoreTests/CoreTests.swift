@@ -107,6 +107,7 @@ final class CoreTests: XCTestCase {
     }
 
     func testAppNames() {
+        XCTAssertEqual(Apps.name("/Users/x/.local/share/claude/versions/2.1.332").name, "Claude")
         XCTAssertEqual(Apps.name("/Applications/A.app/Contents/Helpers/B.app/Contents/MacOS/B").name, "A")
         XCTAssertEqual(Apps.name("/usr/bin/curl").name, "curl")
         XCTAssertEqual(AppUsageReader.seconds("1-02:03:04.50"), 93784.5)
@@ -118,6 +119,23 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(ProcessScanner.appIndex("/usr/bin/scpfoo"), -1)
         XCTAssertFalse(ProcessScanner.isHisFile("/Users/x/Library/Caches/a.mp4", home: "/Users/x"))
         XCTAssertTrue(ProcessScanner.isHisFile("/Users/x/ve/a.mp4", home: "/Users/x"))
+    }
+
+    func testFinishedUploadWhoseFileStaysOpen() {
+        let t = UploadTracker(), t0 = Date()
+        for i in 0...10 { _ = t.update([file(Int64(i) * 10)], netSent: UInt64(i) * 10_000_000, now: t0 + Double(i)) }
+        XCTAssertEqual(t.update([file(100)], netSent: 100_000_000, now: t0 + 12).first?.phase, .running)
+        XCTAssertEqual(t.update([file(100)], netSent: 100_000_000, now: t0 + 17).first?.phase, .done)
+        XCTAssertEqual(t.update([file(100)], netSent: 100_000_000, now: t0 + 40).first?.phase, .done)
+        XCTAssertTrue(t.update([file(100)], netSent: 100_000_000, now: t0 + 70).isEmpty)
+        XCTAssertTrue(t.update([file(100)], netSent: 100_000_000, now: t0 + 90).isEmpty, "not a new upload")
+    }
+
+    func testPluggingAnAdapterInOrOutKeepsTheSpeedRight() {
+        let m = NetworkReader.moved(from: ["en0": (100, 50), "en7": (9_000, 9_000)], to: ["en0": (130, 60), "en8": (5_000, 5_000)])
+        XCTAssertEqual(m.rx, 30); XCTAssertEqual(m.tx, 10)
+        let reset = NetworkReader.moved(from: ["en0": (100, 50), "en7": (9_000, 9_000)], to: ["en0": (130, 60), "en7": (5, 5)])
+        XCTAssertEqual(reset.rx, 30)
     }
 
     // MARK: Notices
@@ -169,37 +187,45 @@ final class CoreTests: XCTestCase {
 
     // MARK: Claude limits
 
-    func testLimitsLinkKeepsTheStatusLineAndRestoresTheFile() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("q it's \(UUID())")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    func testLimitsAnswer() throws {
+        func parse(_ s: String) -> ClaudeLimits.Answer { ClaudeLimits.parse(try! JSONSerialization.jsonObject(with: Data(s.utf8)) as! [String: Any]) }
+        func answer(_ s: String) -> String { #"{"type":"control_response","response":{"subtype":"success","request_id":"q","response":\#(s)}}"# }
+        guard case .limits(let l) = parse(answer(#"{"rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":4,"resets_at":"2099-12-28T21:00:00.123456+00:00"},"seven_day":{"utilization":10.5,"resets_at":"2020-01-01T00:00:00Z"},"model_scoped":[{"display_name":"Fable","utilization":0,"resets_at":null}]}}"#)) else { return XCTFail() }
+        XCTAssertEqual(l.session?.now(), 0.04)
+        XCTAssertNotNil(l.session?.resets)
+        XCTAssertEqual(l.week?.now(), 0, "that window has started over")
+        XCTAssertEqual(l.models.map(\.name), ["Fable"])
+        XCTAssertEqual(parse(answer(#"{"rate_limits_available":false,"rate_limits":null}"#)), .signedOut)
+        XCTAssertEqual(parse(answer(#"{"rate_limits_available":true,"rate_limits":null}"#)), .failed)
+        XCTAssertEqual(ClaudeUsage.ask(program: "/usr/bin/true"), .failed)
+        XCTAssertEqual(ClaudeUsage.ask(program: nil), .noClaudeCode)
+    }
+
+    func testSignInReportsHowItEnded() {
+        for (program, ok) in [("/usr/bin/true", true), ("/usr/bin/false", false)] {
+            let e = expectation(description: program)
+            XCTAssertNotNil(ClaudeUsage.signIn(program: program) { XCTAssertEqual($0, ok); e.fulfill() })
+            wait(for: [e], timeout: 5)
+        }
+        XCTAssertNil(ClaudeUsage.signIn(program: nil) { _ in })
+    }
+
+    func testOldStatusLineIsPutBack() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("q \(UUID())"), q = dir.appendingPathComponent("Q")
+        try FileManager.default.createDirectory(at: q, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        let file = dir.appendingPathComponent("settings.json"), link = ClaudeLimitsLink(claude: dir, folder: dir.appendingPathComponent("Q"))
-        func run() throws -> String {
-            let o = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
-            let p = Process(), i = Pipe(), out = Pipe()
-            p.executableURL = URL(fileURLWithPath: "/bin/sh"); p.arguments = ["-c", (o["statusLine"] as! [String: Any])["command"] as! String]
-            p.standardInput = i; p.standardOutput = out
-            try p.run()
-            i.fileHandleForWriting.write(Data(#"{"model":{"display_name":"Opus \u0639"},"rate_limits":{"five_hour":{"used_percentage":23.5,"resets_at":4102444800},"seven_day":{"used_percentage":41,"resets_at":1000}}}"#.utf8))
-            try i.fileHandleForWriting.close()
-            let d = out.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
-            return String(decoding: d, as: UTF8.self)
+        let file = dir.appendingPathComponent("settings.json"), ours = "/bin/sh '\(q.path)/claude-statusline.sh'"
+        func check(_ connected: String, before: String, _ expected: String) throws {
+            try connected.write(to: file, atomically: true, encoding: .utf8)
+            try before.write(to: q.appendingPathComponent("claude-statusline-before.txt"), atomically: true, encoding: .utf8)
+            XCTAssertTrue(OldStatusLine(claude: dir, folder: q).restore())
+            XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), expected)
+            XCTAssertFalse(OldStatusLine(claude: dir, folder: q).restore(), "once only")
         }
-        for (original, prints) in [("{\n  \"zeta\": 1,\n  \"statusLine\": {\"type\": \"command\", \"command\": \"sed 's/.*display_name\\\":\\\"//' | cut -c1-4\"},\n  \"alpha\": [1, 2]\n}\n", "Opus"),
-                                   ("{\n  \"zeta\": 1\n}\n", "")] {
-            try original.write(to: file, atomically: true, encoding: .utf8)
-            XCTAssertFalse(link.connected)
-            try link.connect(); try link.connect()
-            XCTAssertTrue(link.connected)
-            XCTAssertEqual(try run().trimmingCharacters(in: .whitespacesAndNewlines), prints)
-            XCTAssertEqual(link.read()?.session?.now(), 0.235)
-            XCTAssertEqual(link.read()?.week?.now(), 0, "that window has started over")
-            try link.disconnect()
-            XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), original)
-        }
-        try "not json".write(to: file, atomically: true, encoding: .utf8)
-        XCTAssertThrowsError(try link.connect())
-        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "not json")
+        let own = "{\n  \"z\": 1,\n  \"statusLine\": {\"type\": \"command\", \"command\": \"bash ~/a.sh\"},\n  \"a\": [1]\n}\n"
+        try check(own.replacingOccurrences(of: "bash ~/a.sh", with: ours), before: "bash ~/a.sh", own)
+        try check("{\n  \"statusLine\": { \"type\": \"command\", \"command\": \"\(ours)\" },\n  \"z\": 1\n}\n", before: "", "{\n  \"z\": 1\n}\n")
+        try check(own, before: "x", own)        // he has changed it since
     }
 
     // MARK: Disk, battery

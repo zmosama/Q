@@ -31,7 +31,7 @@ final class Agenda {
         guard Bundle.main.object(forInfoDictionaryKey: "NSCalendarsFullAccessUsageDescription") != nil else { return }
         NSApp.activate(ignoringOtherApps: true)
         store.requestFullAccessToEvents { [weak self] _, _ in
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.store.reset(); self?.refresh() } }
+            Task { @MainActor [weak self] in self?.store.reset(); self?.refresh() }
         }
     }
 

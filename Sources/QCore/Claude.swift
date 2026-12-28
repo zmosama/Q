@@ -50,6 +50,7 @@ public final class ClaudeReader {
         let status = o["status"] as? String ?? "idle"
         let state: ClaudeSession.State = status == "idle" ? .idle : status.contains("wait") ? .waiting : .working
         let cwd = o["cwd"] as? String ?? ""
+        if cwd == ClaudeUsage.folder.path { return nil }        // Q's own question about the limits
         var s = ClaudeSession(id: id, name: o["name"] as? String ?? "", folder: Self.folder(cwd), state: state,
                               since: (state == .working ? date("promptedAt") : nil) ?? date("statusUpdatedAt") ?? wrote)
         if full, state != .idle, let a = activity(id) { s.action = a.action; s.detail = a.detail; s.request = a.request }

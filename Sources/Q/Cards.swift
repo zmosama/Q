@@ -2,294 +2,354 @@ import AppKit
 import QCore
 import SwiftUI
 
-// The smaller cards: disk, battery, Claude's limits, what is playing.
-
-struct SmallCard<C: View>: View {
+struct Tile: View {
     var section: Section, value: String
-    var level = 0                       // 1 warning, 2 critical
-    var fraction: Double?
-    @ViewBuilder var note: C
+    var temp: Double?
+    var note: String
+    var fraction: Double
+    var history: [Double]
+    var severity: Int?
     var body: some View {
-        let tint = level == 2 ? Ink.critical : level == 1 ? Ink.warning : section.tint
+        let heat = temp.map { $0 >= 98 ? 2 : $0 >= 85 ? 1 : 0 } ?? 0
+        let level = max(severity ?? (fraction > 0.95 ? 2 : fraction > 0.85 ? 1 : 0), heat)
+        let tint = level == 2 ? Ink.critical : level == 1 ? Tint.claude : section.tint
         Card(tint: tint, active: level > 0) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    CardTitle(title: tr(section.title), icon: section.icon, tint: tint).lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text(verbatim: value).font(.system(size: 16, weight: .semibold)).monospacedDigit().fixedSize()
-                }
-                if let fraction { Bar(fraction: fraction, color: tint) }
-                note.font(.system(size: 11)).foregroundStyle(Ink.secondary).lineLimit(1).minimumScaleFactor(0.8)
-            }
-        }
-    }
-}
-
-struct DiskCard: View {
-    var disk: DiskSample
-    var body: some View {
-        let v = disk.volumes.first
-        SmallCard(section: .disk, value: v.map { percent($0.used) } ?? "—", level: v.map { $0.used > 0.97 ? 2 : $0.used > 0.93 ? 1 : 0 } ?? 0, fraction: v?.used ?? 0) {
-            HStack(spacing: 6) {
-                Text(v.map { tr("\(size($0.free)) free", "فاضي \(size($0.free))") } ?? "")
-                Spacer(minLength: 2)
-                let writing = disk.write >= disk.read, rate = max(disk.read, disk.write)
-                if rate >= 1e6 { Text(writing ? tr("Writing \(speed(rate))", "بيكتب \(speed(rate))") : tr("Reading \(speed(rate))", "بيقرا \(speed(rate))")).foregroundStyle(Ink.primary).monospacedDigit() }
-            }
-        }
-    }
-}
-
-struct DiskDetail: View {
-    var model: Model
-    var body: some View {
-        let d = model.disk
-        Facts([(tr("Reading", "قراءة"), speed(d.read)), (tr("Writing", "كتابة"), speed(d.write))])
-        ForEach(d.volumes) { v in
             VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    Image(systemName: v.removable ? "externaldrive" : "internaldrive").foregroundStyle(Tint.disk)
-                    Text(verbatim: v.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                    Spacer()
-                    Text(tr("\(size(v.free)) free of \(size(v.total))", "فاضي \(size(v.free)) من \(size(v.total))")).font(.system(size: 12)).foregroundStyle(Ink.secondary)
-                }
-                Bar(fraction: v.used, color: v.used > 0.97 ? Ink.critical : v.used > 0.93 ? Ink.warning : Tint.disk)
-            }
-        }
-        UsageList(title: tr("Using the disk the most", "أكتر برامج بتستخدم الهارد"), apps: model.usage, tint: Tint.disk, by: { $0.disk < 1000 ? 0 : $0.disk }) { speed($0.disk) }
-    }
-}
-
-struct BatteryCard: View {
-    var battery: Battery?
-    var accessories: Accessories
-    var body: some View {
-        let b = battery, low = b.map { !$0.plugged && $0.level <= 0.2 } ?? false
-        let weakest = accessories.items.min { $0.level < $1.level }
-        SmallCard(section: .battery, value: b.map { percent($0.level) } ?? "—", level: low ? (b!.level <= 0.1 ? 2 : 1) : 0, fraction: b?.level ?? 0) {
-            HStack(spacing: 4) {
-                if let b { Text(BatteryCard.state(b)) }
-                Spacer(minLength: 2)
-                if let w = weakest { Text(verbatim: "\u{2068}\(w.name)\u{2069} \(percent(w.level))").foregroundStyle(w.level <= 0.2 ? Ink.warning : Ink.secondary) }
-            }
-        }
-    }
-    @MainActor static func state(_ b: Battery) -> String {
-        if b.charging { return b.remaining.map { tr("Full in \(clock($0 / 60))", "تتملي بعد \(clock($0 / 60))") } ?? tr("Charging", "بتشحن") }
-        if b.plugged { return tr("Plugged in", "على الشاحن") }
-        return b.remaining.map { tr("\(clock($0 / 60)) left", "فاضل \(clock($0 / 60))") } ?? tr("On battery", "على البطارية")
-    }
-}
-
-struct BatteryDetail: View {
-    var battery: Battery?
-    var accessories: Accessories
-    var body: some View {
-        if let b = battery {
-            Facts([(tr("Charge", "الشحن"), percent(b.level)), (tr("State", "الحالة"), BatteryCard.state(b)), (tr("Health", "الصحة"), accessories.health ?? "—"),
-                   (tr("Cycles", "دورات الشحن"), b.cycles.map(String.init) ?? "—")] + (b.temp.map { [(tr("Temperature", "الحرارة"), degrees($0))] } ?? [])
-                  + [(tr("Power", "الطاقة"), b.watts.map { abs($0) < 0.05 ? "0 W" : String(format: "%.1f W", abs($0)) } ?? "—")])
-            Bar(fraction: b.level, color: Tint.battery)
-        }
-        ListTitle(tr("Connected devices", "الأجهزة المتوصلة"))
-        if accessories.items.isEmpty { Text(tr("No connected device reports its battery", "مفيش جهاز متوصل بيقول بطاريته")).font(.system(size: 12)).foregroundStyle(Ink.muted) }
-        ForEach(accessories.items) { i in
-            HStack(spacing: 7) {
-                Image(systemName: icon(i.kind)).foregroundStyle(Tint.battery).frame(width: 18)
-                Text(verbatim: "\u{2068}\(i.name)\u{2069}").font(.system(size: 13)).lineLimit(1)
-                if !i.part.en.isEmpty { Text(tr(i.part)).font(.system(size: 12)).foregroundStyle(Ink.secondary) }
-                Spacer()
-                Bar(fraction: i.level, color: i.level <= 0.2 ? Ink.warning : Tint.battery).frame(width: 160)
-                Text(verbatim: percent(i.level)).font(.system(size: 13, weight: .semibold)).monospacedDigit().frame(width: 48, alignment: .trailing)
-            }
-        }
-    }
-    private func icon(_ kind: String) -> String {
-        switch kind.lowercased() {
-        case "headphones", "headset": "headphones"
-        case "mouse": "computermouse"
-        case "keyboard": "keyboard"
-        case "gamepad", "gamecontroller": "gamecontroller"
-        default: "wave.3.right"
-        }
-    }
-}
-
-// MARK: - Claude's limits
-
-struct LimitsCard: View {
-    var model: Model
-    var body: some View {
-        let l = model.limits, now = max(l?.session?.now() ?? 0, l?.week?.now() ?? 0)
-        SmallCard(section: .limits, value: l?.session.map { percent($0.now()) } ?? "", level: now >= 0.95 ? 2 : now >= 0.8 ? 1 : 0, fraction: l?.session?.now()) {
-            if let l {
-                HStack(spacing: 4) {
-                    if let r = l.session?.resets, r > Date() { Text(tr("Resets \(dayTime(r))", "بترجع \(dayTime(r))")) } else { Text(tr("5 hours", "5 ساعات")) }
+                HStack {
+                    CardTitle(title: tr(section.title), icon: section.icon, tint: tint)
                     Spacer(minLength: 2)
-                    if let w = l.week { Text(tr("Week \(percent(w.now()))", "الأسبوع \(percent(w.now()))")) }
+                    if let temp { Temperature(value: temp) }
                 }
-            } else {
-                Text(model.limitsConnected ? tr("Waiting for Claude Code", "مستني Claude Code") : tr("Click to connect", "دوس عشان توصّلها"))
+                Text(verbatim: value).font(.system(size: 25, weight: .semibold))
+                Bar(fraction: fraction, color: tint)
+                Text(note).font(.system(size: 11)).foregroundStyle(Ink.muted).lineLimit(1).minimumScaleFactor(0.8)
+                Spark(series: [(history, tint)], top: 1)
             }
         }
     }
 }
 
-struct LimitsDetail: View {
+struct Temperature: View {
+    var value: Double
+    var body: some View {
+        HStack(spacing: 2) {
+            if value >= 85 { Image(systemName: "flame.fill").foregroundStyle(value >= 98 ? Ink.critical : Ink.warning) }
+            Text(verbatim: "\(Int(value.rounded()))°")
+        }
+        .font(.system(size: 13, weight: .semibold)).monospacedDigit()
+        .accessibilityLabel(tr("Temperature \(Int(value.rounded())) degrees", "الحرارة \(Int(value.rounded())) درجة"))
+    }
+}
+
+struct NetworkTile: View {
     var model: Model
     var body: some View {
-        if let l = model.limits {
-            window(tr("Current 5 hours", "الـ5 ساعات الحالية"), l.session)
-            window(tr("This week", "الأسبوع ده"), l.week)
-            Text(tr("As of \(ago(l.updated)). Updates when Claude Code is used in a terminal.", "آخر تحديث \(ago(l.updated)). بتتحدّث لما Claude Code يشتغل في الترمنال."))
-                .font(.system(size: 11)).foregroundStyle(Ink.muted)
-        } else if model.limitsConnected {
-            Text(tr("Connected. The figures appear after Claude's next answer in a terminal.", "اتوصّلت. الأرقام هتظهر بعد أول رد من كلود في الترمنال."))
-                .font(.system(size: 13)).foregroundStyle(Ink.secondary)
-        }
-        if !model.limitsConnected {
-            Text(tr("Claude Code gives these figures only to its status line. Connecting changes one line in ~/.claude/settings.json: Q notes the figures, then runs your own status line as before. Disconnect puts the line back.",
-                    "‏Claude Code بيدي الأرقام دي للـstatus line بس. التوصيل بيغيّر سطر واحد في \u{2066}~/.claude/settings.json\u{2069}: ‏Q ياخد الأرقام وبعدها يشغّل الـstatus line بتاعك زي ما هو. والفصل بيرجّع السطر زي ما كان."))
-                .font(.system(size: 12)).foregroundStyle(Ink.secondary).fixedSize(horizontal: false, vertical: true)
-        }
-        HStack {
-            Chip(title: model.limitsConnected ? tr("Disconnect", "افصل") : tr("Connect", "وصّل"), icon: "link", tint: Tint.claude, on: false) { model.toggleLimits() }
-            if model.limitsFailed {
-                Text(tr("Could not change settings.json, so it was left as it is.", "ماقدرتش أغيّر settings.json، فسبته زي ما هو.")).font(.system(size: 12)).foregroundStyle(Ink.warning)
+        let tint = model.network.link == .none ? Ink.critical : Tint.net
+        Card(tint: tint, active: model.network.link == .none) {
+            VStack(alignment: .leading, spacing: 5) {
+                CardTitle(title: tr(Section.net.title), icon: "network", tint: tint)
+                row(tr("Download", "داونلود"), "arrow.down", model.network.down, Tint.net)
+                row(tr("Upload", "أبلود"), "arrow.up", model.network.up, Tint.claude)
+                Spark(series: [(model.downHistory, Tint.net), (model.upHistory, Tint.claude)],
+                      top: max(100_000, (model.downHistory + model.upHistory).max() ?? 0))
             }
         }
     }
-    @ViewBuilder private func window(_ title: String, _ w: ClaudeLimits.Window?) -> some View {
-        if let w {
-            let v = w.now()
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(title).font(.system(size: 13, weight: .semibold))
-                    Spacer()
-                    Text(verbatim: percent(v)).font(.system(size: 20, weight: .semibold)).monospacedDigit()
-                }
-                Bar(fraction: v, color: v >= 0.95 ? Ink.critical : v >= 0.8 ? Ink.warning : Tint.claude)
-                if let r = w.resets, r > Date() { Text(tr("Resets \(dayTime(r))", "بترجع \(dayTime(r))")).font(.system(size: 11)).foregroundStyle(Ink.secondary) }
-            }
+    func row(_ t: String, _ i: String, _ v: Double, _ c: Color) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: i).font(.system(size: 11, weight: .bold)).foregroundStyle(c)
+            Text(t).font(.system(size: 11)).foregroundStyle(Ink.secondary)
+            Spacer(minLength: 2)
+            Text(verbatim: speed(v)).font(.system(size: 13, weight: .semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
         }
     }
 }
 
-// MARK: - Now playing
-
-struct MusicCard: View {
-    var model: Model
+/// Who is on the internet: the busiest three, side by side.
+struct NetAppsCard: View {
+    var apps: [AppUsage]?
     var body: some View {
-        Card(tint: Tint.music, active: model.song?.playing == true) {
-            if let s = model.song {
-                HStack(spacing: 10) {
-                    Artwork(image: model.artwork, size: 46)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(verbatim: s.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                        Text(verbatim: s.artist.isEmpty ? s.app : s.artist).font(.system(size: 11)).foregroundStyle(Ink.secondary).lineLimit(1)
-                    }
-                    Spacer(minLength: 4)
-                    Transport(playing: s.playing, size: 15)
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 7) {
-                    CardTitle(title: tr(Section.music.title), icon: Section.music.icon, tint: Tint.music)
-                    Text(tr("Nothing playing", "مفيش حاجة شغالة")).font(.system(size: 12)).foregroundStyle(Ink.muted)
-                }
-            }
-        }
-    }
-}
-
-struct MusicDetail: View {
-    var model: Model
-    var body: some View {
-        if let s = model.song {
-            HStack(spacing: 18) {
-                Artwork(image: model.artwork, size: 130)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(verbatim: s.title).font(.system(size: 18, weight: .semibold)).lineLimit(2)
-                    Text(verbatim: [s.artist, s.album].filter { !$0.isEmpty }.joined(separator: " · ")).font(.system(size: 13)).foregroundStyle(Ink.secondary).lineLimit(1)
-                    Text(verbatim: s.app).font(.system(size: 11)).foregroundStyle(Ink.muted)
-                    Spacer(minLength: 0)
-                    TimelineView(.periodic(from: .now, by: 1)) { t in
-                        VStack(spacing: 5) {
-                            if s.duration > 0 { Bar(fraction: s.position(t.date) / s.duration, color: Tint.music) }
-                            HStack {
-                                Text(verbatim: clock(s.position(t.date)))
-                                Spacer()
-                                if s.duration > 0 { Text(verbatim: clock(s.duration)) }
-                            }
-                            .font(.system(size: 11)).monospacedDigit().foregroundStyle(Ink.secondary)
+        Card(tint: Tint.net) {
+            HStack(spacing: 14) {
+                CardTitle(title: tr(Section.apps.title), icon: Section.apps.icon, tint: Tint.net).fixedSize()
+                Spacer(minLength: 0)
+                if let apps {
+                    let busy = apps.filter { max($0.down, $0.up) >= 1000 }.prefix(3)
+                    if busy.isEmpty { Text(tr("Nothing right now", "محدش دلوقتي")).font(.system(size: 12)).foregroundStyle(Ink.muted) }
+                    ForEach(busy) { a in
+                        HStack(spacing: 5) {
+                            AppIcon(path: a.path)
+                            Text(verbatim: a.name).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                            // the busier direction only, to leave room for the name; the opened card has both
+                            if a.down >= a.up { Rate(icon: "arrow.down", value: a.down, color: Tint.net) }
+                            else { Rate(icon: "arrow.up", value: a.up, color: Tint.claude) }
                         }
                     }
-                    Transport(playing: s.playing, size: 20).frame(maxWidth: .infinity)
+                } else { ProgressView().controlSize(.mini) }
+            }
+            .frame(height: 18)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct UploadCard: View {
+    var uploads: [Upload]
+    var body: some View {
+        let stopped = uploads.contains { $0.phase == .stopped }
+        let tint = stopped ? Ink.critical : Tint.upload
+        Card(tint: tint, active: !uploads.isEmpty) { VStack(alignment: .leading, spacing: 9) {
+            if uploads.isEmpty {
+                HStack {
+                    CardTitle(title: tr(Section.upload.title), icon: "arrow.up.circle", tint: tint)
+                    Spacer()
+                    Text(tr("No file is uploading", "مفيش ملف بيترفع دلوقتي")).font(.system(size: 12)).foregroundStyle(Ink.muted)
                 }
             }
-            .frame(height: 150)
-        } else { Text(tr("Nothing playing", "مفيش حاجة شغالة")).font(.system(size: 13)).foregroundStyle(Ink.secondary) }
+            ForEach(uploads.prefix(3)) { UploadRow(upload: $0) }
+        }
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
-struct Artwork: View {
-    var image: NSImage?
-    var size: CGFloat
+struct UploadRow: View {
+    var upload: Upload
     var body: some View {
-        Group {
-            if let image { Image(nsImage: image).resizable().aspectRatio(contentMode: .fill) }
-            else { ZStack { Tint.music.opacity(0.25); Image(systemName: "music.note").font(.system(size: size * 0.4)).foregroundStyle(Tint.music) } }
+        let u = upload
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Image(systemName: u.phase == .done ? "checkmark.circle.fill" : u.phase == .stopped ? "exclamationmark.triangle.fill" : "arrow.up.circle.fill")
+                    .foregroundStyle(u.phase == .stopped ? Ink.critical : Tint.upload)
+                Text(verbatim: u.name).font(.system(size: 13, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                Text(tr("from", "من") + " " + u.app).font(.system(size: 12)).foregroundStyle(Ink.secondary).fixedSize()
+                Spacer(minLength: 8)
+                Text(verbatim: (u.estimated ? "≈ " : "") + percent(u.progress)).font(.system(size: 15, weight: .semibold)).monospacedDigit()
+            }
+            Bar(fraction: u.progress, color: u.phase == .stopped ? Ink.critical : Tint.upload)
+            HStack {
+                Text(verbatim: "\(bytes(u.sent)) / \(bytes(u.size))").environment(\.layoutDirection, .leftToRight)
+                Spacer()
+                switch u.phase {
+                case .done: Text(tr("Uploaded", "اترفع"))
+                case .stopped: Text(tr("Upload stopped before the end", "الرفع وقف قبل ما يخلص"))
+                case .running:
+                    if let r = u.remaining { Text("\(speed(u.speed)) · \(left(r))") } else { Text(tr("Waiting for the network", "مستني النت")) }
+                }
+            }
+            .font(.system(size: 11)).monospacedDigit().foregroundStyle(Ink.secondary)
         }
-        .frame(width: size, height: size).clipShape(RoundedRectangle(cornerRadius: size * 0.16, style: .continuous))
-        .accessibilityHidden(true)
     }
 }
 
-struct Transport: View {
-    var playing: Bool, size: CGFloat
+struct JaveCard: View {
+    var model: Model
     var body: some View {
-        HStack(spacing: size * 0.5) {
-            button("backward.fill", tr("Previous", "اللي قبلها"), .previous)
-            button(playing ? "pause.fill" : "play.fill", playing ? tr("Pause", "وقّف") : tr("Play", "شغّل"), .toggle)
-            button("forward.fill", tr("Next", "اللي بعدها"), .next)
+        let j = model.jave
+        let tint = j.alerts.isEmpty ? Tint.jave : Ink.warning
+        Card(tint: tint, active: !j.jobs.isEmpty || !j.alerts.isEmpty) {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack {
+                    CardTitle(title: "JAVE", icon: "film", tint: tint)
+                    Spacer()
+                    Text(!j.running ? tr("Closed", "مقفول") : j.jobs.isEmpty ? tr("Nothing running", "مفيش حاجة شغالة") : tr("Running", "شغال")).font(.system(size: 11))
+                        .foregroundStyle(j.jobs.isEmpty ? Ink.muted : Ink.primary)
+                }
+                JaveStatusView(model: model, jobLimit: 3)
+            }
         }
-        .environment(\.layoutDirection, .leftToRight)       // players keep this order in Arabic too
-    }
-    private func button(_ icon: String, _ name: String, _ c: NowPlayingReader.Command) -> some View {
-        Button { if !demo { NowPlayingReader.command(c) } } label: {
-            Image(systemName: icon).font(.system(size: c == .toggle ? size * 1.25 : size)).frame(width: size * 2, height: size * 2).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain).accessibilityLabel(name)
     }
 }
 
-func size(_ b: Int64) -> String {
-    let g = Double(b) / 1e9
-    return "\u{2066}" + (g >= 1000 ? String(format: "%.2f TB", g / 1000) : String(format: "%.0f GB", g)) + "\u{2069}"
+struct JaveStatusView: View {
+    var model: Model, jobLimit: Int
+    var body: some View {
+        let j = model.jave
+        VStack(alignment: .leading, spacing: 9) {
+            if let p = j.project {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: p).font(.system(size: 13, weight: .semibold)).lineLimit(2)
+                    if let c = j.channel { Text(verbatim: c).font(.system(size: 11)).foregroundStyle(Ink.secondary) }
+                }
+                Stages(status: j)
+            } else if j.running {
+                Text(tr("No episode open", "مفيش حلقة مفتوحة")).font(.system(size: 12)).foregroundStyle(Ink.muted)
+            }
+            ForEach(j.jobs.prefix(jobLimit)) { t in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(tr(t.title)).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                        Spacer()
+                        if let p = t.progress { Text(verbatim: percent(p)).font(.system(size: 13, weight: .semibold)).monospacedDigit() }
+                        else { ProgressView().controlSize(.mini) }
+                    }
+                    if let p = t.progress { Bar(fraction: p, color: Tint.jave) }
+                    HStack {
+                        Text(verbatim: t.message).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Text(t.remaining.map(left) ?? clock(t.elapsed)).monospacedDigit().fixedSize()
+                    }
+                    .font(.system(size: 11)).foregroundStyle(Ink.secondary)
+                }
+            }
+            ForEach(model.javeHelpers) { h in
+                Text("\(h.name)\(h.count > 1 ? " ×\(h.count)" : "") · \(clock(Date().timeIntervalSince(h.started)))")
+                    .font(.system(size: 11)).monospacedDigit().foregroundStyle(Ink.secondary)
+            }
+            if !j.alerts.isEmpty {
+                Label(tr("JAVE has an open alert", "فيه تنبيه مفتوح في JAVE"), systemImage: "exclamationmark.triangle.fill").font(.system(size: 11)).foregroundStyle(Ink.warning)
+            }
+        }
+    }
 }
-func oneLine(_ s: String) -> String { s.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
 
-/// Chips side by side, as many in a row as fit.
-struct Flow: Layout {
-    var spacing: CGFloat = 8
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let r = rows(proposal.width ?? .infinity, subviews)
-        return CGSize(width: proposal.width ?? r.map(\.width).max() ?? 0, height: r.reduce(0) { $0 + $1.height } + spacing * CGFloat(max(0, r.count - 1)))
-    }
-    func placeSubviews(in b: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var y = b.minY
-        for r in rows(b.width, subviews) {
-            var x = b.minX
-            for i in r.items { let s = subviews[i].sizeThatFits(.unspecified); subviews[i].place(at: CGPoint(x: x, y: y), proposal: .unspecified); x += s.width + spacing }
-            y += r.height + spacing
+struct Stages: View {
+    var status: JaveStatus
+    var body: some View {
+        HStack(alignment: .top, spacing: 4) {
+            ForEach(JaveStatus.Stage.allCases, id: \.self) { s in
+                let done = status.done.contains(s), now = status.current == s
+                VStack(spacing: 4) {
+                    Capsule().fill(done ? Tint.jave.opacity(0.5) : now ? Tint.jave : Ink.track).frame(height: 4)
+                    HStack(spacing: 2) {
+                        if done { Image(systemName: "checkmark").font(.system(size: 8, weight: .bold)) }
+                        Text(tr(s.title))
+                    }
+                    .font(.system(size: 10, weight: now ? .bold : .regular)).foregroundStyle(now ? Ink.primary : Ink.secondary).lineLimit(1).fixedSize()
+                }
+                .frame(maxWidth: .infinity)
+            }
         }
     }
-    private func rows(_ width: CGFloat, _ v: Subviews) -> [(items: [Int], width: CGFloat, height: CGFloat)] {
-        var out: [(items: [Int], width: CGFloat, height: CGFloat)] = []
-        for i in v.indices {
-            let s = v[i].sizeThatFits(.unspecified)
-            if let l = out.last, l.width + spacing + s.width <= width { out[out.count - 1] = (l.items + [i], l.width + spacing + s.width, max(l.height, s.height)) }
-            else { out.append(([i], s.width, s.height)) }
+}
+
+/// The apps he chose to follow: open or not, and how hard each is working.
+struct ProgramsCard: View {
+    var model: Model
+    static func name(_ path: String) -> String { ((path as NSString).lastPathComponent as NSString).deletingPathExtension }
+
+    var body: some View {
+        Card(tint: Tint.jave) {
+            VStack(alignment: .leading, spacing: 10) {
+                CardTitle(title: tr(Section.programs.title), icon: Section.programs.icon, tint: Tint.jave)
+                ProgramRows(model: model, limit: 4, detailed: false)
+            }
         }
-        return out
+    }
+}
+
+struct ProgramRows: View {
+    var model: Model
+    var limit: Int
+    var detailed: Bool
+    var body: some View {
+        let watched = Prefs.shared.watched
+        let running = model.demoRunning ?? Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.path })
+        let use = Dictionary(model.usage.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
+        // open ones first, in his order
+        let sorted = watched.filter(running.contains) + watched.filter { !running.contains($0) }
+        VStack(alignment: .leading, spacing: 9) {
+            if watched.isEmpty {
+                Text(tr("Choose apps to follow in Settings.", "اختار البرامج اللي تتابعها من الإعدادات.")).font(.system(size: 12)).foregroundStyle(Ink.secondary)
+            }
+            ForEach(sorted.prefix(limit), id: \.self) { p in
+                let u = use[p], open = running.contains(p), working = (u?.cpu ?? 0) >= 0.5 || (u?.gpu ?? 0) >= 0.2
+                HStack(spacing: 7) {
+                    AppIcon(path: p).opacity(open ? 1 : 0.5)
+                    Text(verbatim: ProgramsCard.name(p)).font(.system(size: 13, weight: open ? .semibold : .regular)).lineLimit(1)
+                        .foregroundStyle(open ? Ink.primary : Ink.secondary)
+                    Spacer(minLength: 6)
+                    if open, let u {
+                        if detailed {
+                            figure("CPU", percentOfCore(u.cpu)); figure("GPU", percentOfCore(u.gpu)); figure(tr("Memory", "رامات"), memory(u.memory))
+                        } else {
+                            Text(verbatim: "\(percentOfCore(u.cpu)) · \(memory(u.memory))").font(.system(size: 11)).monospacedDigit().foregroundStyle(Ink.secondary).fixedSize()
+                        }
+                    }
+                    Text(!open ? tr("Closed", "مقفول") : working ? tr("Working", "شغال") : tr("Open", "مفتوح"))
+                        .font(.system(size: 11, weight: working && open ? .semibold : .regular))
+                        .foregroundStyle(working && open ? Tint.upload : Ink.muted).fixedSize()
+                        .frame(minWidth: detailed ? 60 : 0, alignment: .trailing)
+                }
+            }
+            if watched.count > limit { Text(verbatim: "+\(watched.count - limit)").font(.system(size: 11)).foregroundStyle(Ink.muted) }
+        }
+    }
+    private func figure(_ t: String, _ v: String) -> some View {
+        HStack(spacing: 4) {
+            Text(t).foregroundStyle(Ink.muted)
+            Text(verbatim: v).monospacedDigit().foregroundStyle(Ink.primary)
+        }
+        .font(.system(size: 12)).lineLimit(1).frame(width: 110, alignment: .leading)
+    }
+}
+
+struct ClaudeCard: View {
+    var sessions: [ClaudeSession]
+    var body: some View {
+        let active = sessions.filter { $0.state != .idle }, idle = sessions.filter { $0.state == .idle }
+        let shown = active.prefix(4)
+        let tint = active.contains { $0.state == .waiting } ? Ink.warning : Tint.claude
+        Card(tint: tint, active: !active.isEmpty) {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack {
+                    CardTitle(title: tr(Section.claude.title), icon: "sparkle", tint: tint)
+                    Spacer()
+                    Text(active.isEmpty ? tr("Not working on anything", "مش شغال على حاجة") : tr("\(active.count) working · \(idle.count) idle", "\(active.count) شغالة · \(idle.count) واقفة"))
+                        .font(.system(size: 11)).foregroundStyle(active.isEmpty ? Ink.muted : Ink.primary)
+                }
+                ForEach(shown) { ClaudeRow(session: $0, lines: 1) }
+                if active.count > shown.count { Text(tr("\(active.count - shown.count) more", "و\(active.count - shown.count) كمان")).font(.system(size: 11)).foregroundStyle(Ink.muted) }
+                if !idle.isEmpty, active.count < 4 {
+                    if !active.isEmpty { Rectangle().fill(Ink.track).frame(height: 1) }
+                    ForEach(idle.prefix(active.isEmpty ? 4 : 2)) { ClaudeIdleRow(session: $0) }
+                }
+            }
+        }
+    }
+}
+
+struct ClaudeRow: View {
+    var session: ClaudeSession, lines: Int
+    var body: some View {
+        let s = session
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Image(systemName: s.state == .waiting ? "exclamationmark.bubble.fill" : "circle.fill")
+                    .font(.system(size: s.state == .waiting ? 11 : 7)).foregroundStyle(s.state == .waiting ? Ink.warning : Tint.claude)
+                Text(verbatim: s.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                Spacer(minLength: 6)
+                Text(verbatim: clock(Date().timeIntervalSince(s.since))).font(.system(size: 11)).monospacedDigit().foregroundStyle(Ink.secondary)
+            }
+            Text(s.state == .waiting ? tr("Waiting for you", "مستنيك ترد") + (s.detail.isEmpty ? "" : ": \u{2068}\(s.detail)\u{2069}") : tr(s.action) + (s.detail.isEmpty ? "" : ": \u{2068}\(s.detail)\u{2069}"))
+                .font(.system(size: 12)).lineLimit(lines).truncationMode(.tail)
+            if !s.request.isEmpty, s.request != s.name {
+                Text(tr("Asked", "المطلوب") + ": \u{2068}\(s.request)\u{2069}").font(.system(size: 11)).foregroundStyle(Ink.secondary).lineLimit(lines)
+            }
+            FolderLabel(session: s)
+        }
+    }
+}
+
+struct ClaudeIdleRow: View {
+    var session: ClaudeSession
+    var body: some View {
+        let s = session
+        HStack(spacing: 6) {
+            Text(verbatim: s.name).font(.system(size: 12)).lineLimit(1)
+            FolderLabel(session: s)
+            Spacer(minLength: 6)
+            Text(ago(s.since)).font(.system(size: 11)).foregroundStyle(Ink.muted).fixedSize()
+        }
+        .foregroundStyle(Ink.secondary)
+    }
+}
+
+struct FolderLabel: View {
+    var session: ClaudeSession
+    var body: some View {
+        let s = session
+        Label { Text(s.folder.isEmpty ? tr("Chat", "محادثة") : "\u{2066}\(s.folder)\u{2069}") } icon: { Image(systemName: s.folder.isEmpty ? "bubble.left" : "folder") }
+            .font(.system(size: 11)).foregroundStyle(Ink.muted).lineLimit(1)
     }
 }

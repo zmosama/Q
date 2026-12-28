@@ -21,7 +21,7 @@ A status screen that lives in the MacBook's notch. Click the notch and it opens.
 - **Uploads**: a real progress bar for a file going up from Chrome, Safari, other browsers, Google Drive, MEGA, `rclone`, `curl` and more
 - **Apps**: follow the ones you choose (Final Cut, Premiere, DaVinci, Blender…) and see which are open and working
 - **Claude**: what each Claude Code session is doing now, and where
-- **Claude limits**: how much of the 5-hour and weekly limits is used (you connect it with one click)
+- **Claude limits**: how much of the 5-hour and weekly limits is used
 - **Disk and battery**: free space, speed and the apps using the disk; battery health, cycles, and AirPods, mouse or keyboard levels
 - **Now playing**: the song or video from any app, with its controls
 - **Next event**: from your calendars
@@ -52,7 +52,7 @@ Everything is read on your Mac, and nothing is sent anywhere.
 | Uploads | how far the app has read into the file, counted only when as many bytes have left the Mac |
 | Internet by app | macOS's `nettop`, only while the panel is open |
 | Claude | the session files in `~/.claude`. Their format is undocumented and may change |
-| Claude limits | Claude Code gives them only to its status line. **Connect** changes that one line in `~/.claude/settings.json` so Q can note the figures and then run your own status line; **Disconnect** puts it back. They update when Claude Code is used in a terminal |
+| Claude limits | Q asks your own Claude Code, which must be signed in (the card has a button for it); the question uses nothing of your plan and Q never sees your sign-in |
 | Now playing | macOS's private MediaRemote, asked through `osascript`, only while the panel is open. An update of macOS may break it |
 
 The JAVE card appears only on a Mac with JAVE, the author's own video editor.

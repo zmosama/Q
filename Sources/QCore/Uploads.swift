@@ -39,9 +39,15 @@ public final class UploadTracker {
         var baseOffset: Int64, baseSent: UInt64
         var firstSeen: Date, lastSeen: Date
         var lastOffset: Int64, lastAt: Date
+        var movedAt: Date
         var lower = 0                    // consecutive scans below the furthest point
         var shown = false
         var endedAt: Date?
+
+        mutating func end(_ phase: Upload.Phase, _ now: Date) {
+            endedAt = now; up.phase = phase; up.speed = 0
+            if phase == .done { up.sent = up.size }
+        }
     }
     private var tracks: [String: Track] = [:]
     static let gone = 6.0                // chunked uploads reopen the file between chunks
@@ -61,7 +67,7 @@ public final class UploadTracker {
                 if let old = tracks[k], old.up.phase == .done, f.offset >= old.up.sent { continue }   // still open after the end
                 tracks[k] = Track(up: Upload(path: f.path, app: f.app, size: f.size, sent: f.offset),
                                   baseOffset: f.offset, baseSent: netSent, firstSeen: now, lastSeen: now,
-                                  lastOffset: f.offset, lastAt: now)
+                                  lastOffset: f.offset, lastAt: now, movedAt: now)
                 continue
             }
             t.lastSeen = now
@@ -87,11 +93,14 @@ public final class UploadTracker {
                 t.up.speed = t.up.speed == 0 ? v : t.up.speed * 0.7 + v * 0.3
                 t.lastOffset = max(offset, t.lastOffset); t.lastAt = now
             }
+            if offset > t.up.sent { t.movedAt = now }
             t.up.sent = max(t.up.sent, offset)
             let net = Int64(netSent - t.baseSent), moved = t.up.sent - t.baseOffset
             // two thirds of what was read has left the Mac; the first few MB sit in socket buffers
             if moved > 0, net * 3 >= (moved - 8_000_000) * 2, net > 200_000 { t.shown = true }
             else if net * 3 < (moved - 8_000_000) { t.shown = false }
+            // read to the end and quiet since: some apps keep the file open long after
+            if t.shown, t.up.sent >= t.up.size, now.timeIntervalSince(t.movedAt) > Self.gone { t.end(.done, now) }
             tracks[k] = t
         }
         for (k, var t) in tracks where seen[k] == nil {
@@ -99,14 +108,12 @@ public final class UploadTracker {
                 if now.timeIntervalSince(e) > Self.keep { tracks[k] = nil }
             } else if now.timeIntervalSince(t.lastSeen) > Self.gone {
                 if !t.shown { tracks[k] = nil; continue }
-                t.endedAt = now
-                t.up.speed = 0
-                t.up.phase = t.up.progress >= 0.985 ? .done : .stopped
-                if t.up.phase == .done { t.up.sent = t.up.size }
+                t.end(t.up.progress >= 0.985 ? .done : .stopped, now)
                 tracks[k] = t
             }
         }
-        return tracks.values.filter(\.shown).map(\.up).sorted { ($0.phase == .running ? 0 : 1, $0.path) < ($1.phase == .running ? 0 : 1, $1.path) }
+        // one that is still open after its time is remembered, not shown
+        return tracks.values.filter { t in t.shown && t.endedAt.map { now.timeIntervalSince($0) <= Self.keep } ?? true }.map(\.up).sorted { ($0.phase == .running ? 0 : 1, $0.path) < ($1.phase == .running ? 0 : 1, $1.path) }
     }
 }
 

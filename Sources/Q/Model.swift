@@ -20,9 +20,7 @@ final class Model {
     var song: Song?
     var artwork: NSImage?
     let agenda = Agenda()
-    var limits: ClaudeLimits?
-    var limitsConnected = false
-    var limitsFailed = false
+    let plan = Plan()
     /// Waiting to be told; the first is on screen now.
     var notices: [Notice] = []
     var notice: Notice? { expanded ? nil : notices.first }
@@ -38,7 +36,7 @@ final class Model {
                 netReader.start()
                 if Prefs.shared.shows(.music) { nowPlaying.start() }
                 agenda.refresh()
-                refreshLimits()
+                plan.refresh(olderThan: 30)
                 Task { apply(await sampler.sample(full: true)) }     // do not wait for the slow closed-notch rhythm
             } else { netReader.stop(); nowPlaying.stop() }
         }
@@ -76,7 +74,6 @@ final class Model {
     private let sampler = Sampler()
     private let netReader = NetAppsReader()
     private let nowPlaying = NowPlayingReader()
-    private let limitsLink = ClaudeLimitsLink()
     private var detector = NoticeDetector()
     private var artData: Data?
 
@@ -111,6 +108,7 @@ final class Model {
             }
         }
         agenda.start()
+        Task.detached { OldStatusLine().restore() }
         Task { while true { try? await Task.sleep(for: .seconds(60)); agenda.refresh() } }     // events pass and become next
         Task {       // on its own: JAVE can take seconds to answer while it renders
             let client = JaveClient()
@@ -133,21 +131,11 @@ final class Model {
         Task {
             while let n = notices.first {
                 try? await Task.sleep(for: .seconds(7))
-                while hovering, notices.first?.id == n.id { try? await Task.sleep(for: .milliseconds(300)) }
+                // it waits while he points at it, but not for a pointer that was left there
+                for _ in 0..<60 where hovering && notices.first?.id == n.id { try? await Task.sleep(for: .milliseconds(300)) }
                 if notices.first?.id == n.id { notices.removeFirst() }
             }
         }
-    }
-
-    func refreshLimits() {
-        guard !demo else { return }
-        limitsConnected = limitsLink.connected
-        limits = limitsLink.read()
-    }
-    func toggleLimits() {
-        guard !demo else { return }
-        do { try limitsConnected ? limitsLink.disconnect() : limitsLink.connect(); limitsFailed = false } catch { limitsFailed = true }
-        refreshLimits()
     }
 
     /// Turning the card on while the panel is open has to start it.
@@ -166,7 +154,11 @@ final class Model {
         if expanded {
             netApps = netReader.current?.sorted { $0.down + $0.up > $1.down + $1.up }
         }
-        if let d = s.disk { disk = d; battery = s.battery; readSong(); if Prefs.shared.shows(.limits) { limits = limitsLink.read() } }
+        if let d = s.disk {
+            disk = d; battery = s.battery
+            readSong()
+            plan.refresh(olderThan: 180)
+        }
         system = s.system
         network = s.network
         transfer.update(down: s.network.down, up: s.network.up)

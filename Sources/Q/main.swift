@@ -14,7 +14,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let location = CLLocationManager()
     var controller: NotchController!
 
+    func applicationWillTerminate(_ n: Notification) { model.plan.cancelSignIn() }
+
     func applicationDidFinishLaunching(_ n: Notification) {
+        signal(SIGPIPE, SIG_IGN)        // a helper that quits early must not take the app with it
         controller = NotchController(model: model)
         let args = CommandLine.arguments
         if demo { model.loadDemo() } else {
@@ -60,6 +63,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.focus = f
             try? await Task.sleep(for: .seconds([.cpu, .gpu, .ram, .disk].contains(f) ? 2 : 0.8))
             controller.snapshot(to: dir.appendingPathComponent("detail-\(f.rawValue).png"))
+        }
+        if !demo {
+            model.focus = .limits
+            let plan = model.plan, had = plan.limits
+            plan.limits = nil; plan.problem = .signedOut
+            for (i, s) in [(false, false), (true, false), (false, true)].enumerated() {
+                plan.signingIn = s.0; plan.signInFailed = s.1
+                try? await Task.sleep(for: .seconds(0.6))
+                controller.snapshot(to: dir.appendingPathComponent("signed-out-\(i).png"))
+            }
+            plan.signingIn = false; plan.signInFailed = false; plan.problem = nil; plan.limits = had
         }
         let hid = Prefs.shared.hidden, was = Prefs.shared.language
         Prefs.shared.hidden = [.jave]; model.focus = nil      // as on a Mac without JAVE

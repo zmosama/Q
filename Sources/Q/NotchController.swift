@@ -104,6 +104,7 @@ final class NotchController {
     }
 
     private func shrinkSoon() {
+        shrink?.cancel()
         let w = DispatchWorkItem { [weak self] in self?.shrink = nil; self?.place() }
         shrink = w
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: w)
