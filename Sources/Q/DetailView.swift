@@ -43,6 +43,11 @@ struct DetailCard: View {
         case .jave: JaveDetail(model: model)
         case .programs: ProgramRows(model: model, limit: 14, detailed: true)
         case .claude: ClaudeDetail(sessions: model.claude)
+        case .limits: LimitsDetail(model: model)
+        case .disk: DiskDetail(model: model)
+        case .battery: BatteryDetail(battery: model.battery, accessories: model.accessories)
+        case .music: MusicDetail(model: model)
+        case .calendar: CalendarDetail(agenda: model.agenda)
         }
     }
 

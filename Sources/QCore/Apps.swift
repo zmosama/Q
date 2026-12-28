@@ -10,6 +10,7 @@ public struct AppUsage: Identifiable, Equatable, Sendable {
     public var cpu = 0.0                 // 1 = one core, as in Activity Monitor
     public var memory: UInt64 = 0
     public var gpu = 0.0                 // share of the GPU's time
+    public var disk = 0.0                // bytes per second, reading and writing
     public var down = 0.0, up = 0.0      // bytes per second
     public init(name: String, path: String, down: Double = 0, up: Double = 0) { self.name = name; self.path = path; self.down = down; self.up = up }
 }
@@ -40,6 +41,7 @@ public enum Apps {
         Dictionary(grouping: all, by: \.id).values.map { g in
             var a = g.first { !$0.path.isEmpty } ?? g[0]
             a.cpu = g.reduce(0) { $0 + $1.cpu }; a.memory = g.reduce(0) { $0 + $1.memory }; a.gpu = g.reduce(0) { $0 + $1.gpu }
+            a.disk = g.reduce(0) { $0 + $1.disk }
             a.down = g.reduce(0) { $0 + $1.down }; a.up = g.reduce(0) { $0 + $1.up }
             return a
         }
@@ -48,7 +50,7 @@ public enum Apps {
 
 /// CPU, memory and GPU of every app. `ps` because it may read the system's processes too; this app may not.
 public final class AppUsageReader {
-    private var last: (at: Date, cpu: [pid_t: Double], gpu: [pid_t: Double])?
+    private var last: (at: Date, cpu: [pid_t: Double], gpu: [pid_t: Double], disk: [pid_t: UInt64])?
     public init() {}
 
     public func read() -> [AppUsage] {
@@ -62,13 +64,15 @@ public final class AppUsageReader {
 
         let now = Date(), gpu = gpuSeconds()
         let dt = last.map { max(0.2, now.timeIntervalSince($0.at)) } ?? 0
-        var cpu: [pid_t: Double] = [:]
+        var cpu: [pid_t: Double] = [:], disk: [pid_t: UInt64] = [:]
         var out: [AppUsage] = []
         for line in text.split(separator: "\n") {
             let f = line.split(maxSplits: 3, omittingEmptySubsequences: true) { $0 == " " }
             guard f.count == 4, let pid = pid_t(f[0]), let rss = UInt64(f[2]) else { continue }
             let t = Self.seconds(f[1])
             cpu[pid] = t
+            let io = ns_disk_bytes(pid)
+            disk[pid] = io
             var path = String(f[3])
             if path.hasPrefix("/System/"), path.contains(".xpc/") { path = Apps.path(ns_responsible_pid(pid)) }
             let who = Apps.name(path)
@@ -79,10 +83,11 @@ public final class AppUsageReader {
             if let l = last {
                 if let c = l.cpu[pid], t >= c { a.cpu = (t - c) / dt }
                 if let g = gpu[pid], let c = l.gpu[pid], g >= c { a.gpu = (g - c) / dt }
+                if let c = l.disk[pid], io >= c { a.disk = Double(io - c) / dt }
             }
             out.append(a)
         }
-        last = (now, cpu, gpu)
+        last = (now, cpu, gpu, disk)
         return Apps.merge(out)
     }
 

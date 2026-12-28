@@ -1,2 +1,3 @@
 "NSLocationWhenInUseUsageDescription" = "Q shows the name of your Wi-Fi network. macOS gives that name only to apps with location access. Q never reads or stores where you are.";
 "NSLocationUsageDescription" = "Q shows the name of your Wi-Fi network. macOS gives that name only to apps with location access. Q never reads or stores where you are.";
+"NSCalendarsFullAccessUsageDescription" = "Q shows your next event and reminds you before it starts. It only reads your calendars, on this Mac.";

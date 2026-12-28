@@ -25,6 +25,10 @@ enum Tint {
     static let upload = Color(red: 0.13, green: 0.80, blue: 0.47)
     static let jave = Color(red: 0.95, green: 0.42, blue: 0.60)
     static let claude = Color(red: 0.95, green: 0.56, blue: 0.30)
+    static let disk = Color(red: 0.55, green: 0.68, blue: 0.82)
+    static let battery = Color(red: 0.55, green: 0.83, blue: 0.30)
+    static let music = Color(red: 0.98, green: 0.36, blue: 0.42)
+    static let calendar = Color(red: 0.42, green: 0.56, blue: 1.0)
 }
 
 /// Black, flush with the top edge, with the notch's small outward curves at the top corners.
@@ -64,14 +68,21 @@ struct NotchView: View {
                         .frame(width: NotchController.openSize.width - 8)
                         .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .top)))
                 } else {
-                    Closed(model: model)
-                        .contentShape(Rectangle())
-                        .onTapGesture(perform: toggle)
-                        .transition(.opacity)
+                    VStack(spacing: 0) {
+                        Closed(model: model)
+                        if let n = model.notice { NoticeRow(notice: n).id(n.id).transition(.opacity) }
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        let s = model.notice?.kind.section
+                        toggle()
+                        if let s, Section.available.contains(s) { model.focus = s }
+                    }
+                    .transition(.opacity)
                 }
             }
             .background(Color.black)
-            .clipShape(NotchShape(top: open ? 12 : 5, bottom: open ? 26 : 11))
+            .clipShape(NotchShape(top: open ? 12 : 5, bottom: open ? 26 : model.notice != nil ? 20 : 11))
             .onHover { model.hovering = $0 }
             Spacer(minLength: 0)
         }
@@ -79,6 +90,7 @@ struct NotchView: View {
         .animation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.38, dampingFraction: 0.82), value: open)
         .animation(.easeOut(duration: 0.18), value: model.hovering)
         .animation(.easeOut(duration: 0.25), value: model.live == nil)
+        .animation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.38, dampingFraction: 0.82), value: model.notice?.id)
     }
 }
 
@@ -126,6 +138,46 @@ struct Closed: View {
         }
         .font(.system(size: 12, weight: .semibold)).monospacedDigit()
         .foregroundStyle(Ink.primary)
+    }
+}
+
+/// What just happened, under the notch for a few seconds.
+struct NoticeRow: View {
+    var notice: Notice
+    var body: some View {
+        let tint = notice.bad ? Ink.critical : notice.kind == .claudeWaiting ? Ink.warning : notice.kind.section.tint
+        HStack(spacing: 10) {
+            Image(systemName: notice.bad ? "exclamationmark.triangle.fill" : notice.kind.icon).font(.system(size: 19, weight: .semibold)).foregroundStyle(tint).frame(width: 26)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(tr(notice.title)).font(.system(size: 13, weight: .semibold)).foregroundStyle(Ink.primary)
+                if !notice.detail.isEmpty { Text(verbatim: notice.detail).font(.system(size: 12)).foregroundStyle(Ink.secondary).truncationMode(.middle) }
+            }
+            .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 20)
+        .frame(width: NotchController.noticeSize.width, height: NotchController.noticeSize.height)
+        .environment(\.layoutDirection, Prefs.shared.language == .ar ? .rightToLeft : .leftToRight)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+extension Notice.Kind {
+    var section: Section {
+        switch self {
+        case .upload: .upload
+        case .jave: .jave
+        case .claudeDone, .claudeWaiting: .claude
+        case .event: .calendar
+        }
+    }
+    var icon: String {
+        switch self {
+        case .upload, .claudeDone: "checkmark.circle.fill"
+        case .jave: "film.fill"
+        case .claudeWaiting: "exclamationmark.bubble.fill"
+        case .event: "calendar"
+        }
     }
 }
 
@@ -185,6 +237,21 @@ struct Panel: View {
                 if prefs.shows(.jave) { JaveCard(model: model).frame(maxWidth: prefs.shows(.claude) ? 300 : .infinity).opens(.jave, model) }
                 if programsInRow { ProgramsCard(model: model).frame(maxWidth: prefs.shows(.claude) ? 300 : .infinity).opens(.programs, model) }
                 if prefs.shows(.claude) { ClaudeCard(sessions: model.claude).opens(.claude, model) }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        if [.disk, .battery, .limits].contains(where: prefs.shows) {
+            HStack(spacing: 10) {
+                if prefs.shows(.disk) { DiskCard(disk: model.disk).opens(.disk, model) }
+                if prefs.shows(.battery) { BatteryCard(battery: model.battery, accessories: model.accessories).opens(.battery, model) }
+                if prefs.shows(.limits) { LimitsCard(model: model).opens(.limits, model) }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        if [.music, .calendar].contains(where: prefs.shows) {
+            HStack(spacing: 10) {
+                if prefs.shows(.music) { MusicCard(model: model).opens(.music, model) }
+                if prefs.shows(.calendar) { CalendarCard(model: model).opens(.calendar, model) }
             }
             .fixedSize(horizontal: false, vertical: true)
         }
@@ -249,24 +316,27 @@ struct SettingsCard: View {
                     }
                 }
                 group(tr("Show in the panel", "يظهر في الشاشة")) {
-                    ForEach([Section.available.prefix(5), Section.available.dropFirst(5)], id: \.first) { row in
-                        HStack(spacing: 8) {
-                            ForEach(row) { s in
-                                Chip(title: tr(s.title), icon: s.icon, tint: s.tint, on: prefs.shows(s)) { prefs.toggle(s) }
-                            }
+                    Flow {
+                        ForEach(Section.available) { s in
+                            Chip(title: tr(s.title), icon: s.icon, tint: s.tint, on: prefs.shows(s)) { prefs.toggle(s); if s == .calendar, prefs.shows(s), !demo { model.agenda.ask() } }
+                        }
+                    }
+                }
+                group(tr("Tell me beside the notch when", "يقولي جنب النوتش لما")) {
+                    Flow {
+                        ForEach(Notice.Kind.allCases.filter { Section.available.contains($0.section) }, id: \.self) { k in
+                            Chip(title: tr(k.title), icon: "bell", tint: k.section.tint, on: prefs.tells(k)) { prefs.toggle(k) }
                         }
                     }
                 }
                 if prefs.shows(.programs) {
                     let all = prefs.watched + Prefs.suggested.filter { !prefs.watched.contains($0) }
                     group(tr("Apps to follow", "البرامج اللي تتابعها")) {
-                        ForEach(Array(stride(from: 0, to: all.count + 1, by: 4)), id: \.self) { i in
-                            HStack(spacing: 8) {
-                                ForEach(all.dropFirst(i).prefix(4), id: \.self) { p in
-                                    Chip(title: ProgramsCard.name(p), icon: "circle", tint: Tint.jave, on: prefs.watched.contains(p)) { prefs.watch(p) }
-                                }
-                                if all.count - i < 4 { Chip(title: tr("Add an app…", "ضيف برنامج…"), icon: "plus", tint: Tint.jave, on: false, action: addApp) }
+                        Flow {
+                            ForEach(all, id: \.self) { p in
+                                Chip(title: ProgramsCard.name(p), icon: "circle", tint: Tint.jave, on: prefs.watched.contains(p)) { prefs.watch(p) }
                             }
+                            Chip(title: tr("Add an app…", "ضيف برنامج…"), icon: "plus", tint: Tint.jave, on: false, action: addApp)
                         }
                     }
                 }
@@ -793,7 +863,7 @@ struct FolderLabel: View {
 
 // MARK: - Text
 
-func percent(_ v: Double) -> String { "\(Int((min(1, max(0, v)) * 100).rounded(.down)))%" }
+func percent(_ v: Double) -> String { "\(Int((min(1, max(0, v)) * 100 + 1e-6).rounded(.down)))%" }
 func gigabytes(_ b: UInt64) -> String { String(format: "%.0f", Double(b) / 1_073_741_824) }
 func bytes(_ b: Int64) -> String { b >= 1_000_000_000 ? String(format: "%.2f GB", Double(b) / 1e9) : String(format: "%.0f MB", Double(b) / 1e6) }
 func speed(_ v: Double) -> String {

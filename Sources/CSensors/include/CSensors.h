@@ -23,6 +23,8 @@ int64_t ns_pid_start(pid_t pid);
 pid_t ns_responsible_pid(pid_t pid);
 /// Activity Monitor's "Memory" for a process of this user; 0 when unreadable.
 uint64_t ns_footprint(pid_t pid);
+/// Bytes a process of this user has read from and written to disks; 0 when unreadable.
+uint64_t ns_disk_bytes(pid_t pid);
 /// Runs a program on its own terminal and returns the master side, or -1. When the master closes, even because this app
 /// was killed, the program gets SIGHUP: it can never outlive us.
 int ns_spawn_on_terminal(const char *path, char *const argv[], pid_t *pid);

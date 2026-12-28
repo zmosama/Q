@@ -15,7 +15,8 @@ final class FirstClickView<V: View>: NSHostingView<V> {
 
 @MainActor
 final class NotchController {
-    static let openSize = CGSize(width: 780, height: 820)
+    static let openSize = CGSize(width: 780, height: 960)
+    static let noticeSize = CGSize(width: 340, height: 50)
     static let ear: CGFloat = 60
 
     let model: Model
@@ -58,18 +59,22 @@ final class NotchController {
             model.notch = CGSize(width: 190, height: max(24, f.maxY - s.visibleFrame.maxY))
         }
         // The window is only as big as what it shows, so the menu bar beside the notch stays clickable.
-        var size = Self.openSize
+        var size = CGSize(width: Self.openSize.width, height: min(Self.openSize.height, f.height - 40))
         if !model.expanded {
             size = CGSize(width: model.notch.width + (model.live == nil ? 12 : Self.ear * 2 + 12), height: model.notch.height + 6)
+            if model.notice != nil { size.width = max(size.width, Self.noticeSize.width + 24); size.height += Self.noticeSize.height }
         }
         panel.setFrame(NSRect(x: (center - size.width / 2).rounded(), y: f.maxY - size.height, width: size.width, height: size.height), display: true)
     }
 
     private func watchLive() {
-        withObservationTracking { _ = model.live == nil } onChange: { [weak self] in
+        withObservationTracking { _ = model.live == nil; _ = model.notice } onChange: { [weak self] in
             DispatchQueue.main.async { MainActor.assumeIsolated {
                 guard let self else { return }
-                if !self.model.expanded && self.shrink == nil { self.place() }
+                if !self.model.expanded && self.shrink == nil {
+                    // a notice on its way out still needs its room
+                    if self.model.notice == nil, self.panel.frame.height > self.model.notch.height + 7 { self.shrinkSoon() } else { self.place() }
+                }
                 self.watchLive()
             } }
         }
@@ -95,6 +100,10 @@ final class NotchController {
         pinned = false
         model.expanded = false
         if let o = outside { NSEvent.removeMonitor(o); outside = nil }
+        shrinkSoon()
+    }
+
+    private func shrinkSoon() {
         let w = DispatchWorkItem { [weak self] in self?.shrink = nil; self?.place() }
         shrink = w
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: w)

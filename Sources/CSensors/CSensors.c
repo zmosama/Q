@@ -178,3 +178,8 @@ int ns_spawn_on_terminal(const char *path, char *const argv[], pid_t *pid) {
     *pid = p;
     return master;
 }
+
+uint64_t ns_disk_bytes(pid_t pid) {
+    struct rusage_info_v4 r;
+    return proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&r) == 0 ? r.ri_diskio_bytesread + r.ri_diskio_byteswritten : 0;
+}

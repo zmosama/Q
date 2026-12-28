@@ -5,7 +5,7 @@ import SwiftUI
 
 /// The parts of the panel he can hide.
 enum Section: String, CaseIterable, Identifiable {
-    case cpu, gpu, ram, net, apps, upload, jave, programs, claude
+    case cpu, gpu, ram, net, apps, upload, jave, programs, claude, limits, disk, battery, music, calendar
     var id: String { rawValue }
     var title: Phrase {
         switch self {
@@ -18,6 +18,11 @@ enum Section: String, CaseIterable, Identifiable {
         case .jave: Phrase("JAVE", "JAVE")
         case .programs: Phrase("Apps", "البرامج")
         case .claude: Phrase("Claude", "كلود")
+        case .limits: Phrase("Claude limits", "حدود كلود")
+        case .disk: Phrase("Disk", "الهارد")
+        case .battery: Phrase("Battery", "البطارية")
+        case .music: Phrase("Now playing", "شغال دلوقتي")
+        case .calendar: Phrase("Next event", "الميعاد الجاي")
         }
     }
     var icon: String {
@@ -31,6 +36,11 @@ enum Section: String, CaseIterable, Identifiable {
         case .jave: "film"
         case .programs: "square.stack.3d.up"
         case .claude: "sparkle"
+        case .limits: "hourglass"
+        case .disk: "internaldrive"
+        case .battery: "battery.75percent"
+        case .music: "music.note"
+        case .calendar: "calendar"
         }
     }
     var tint: Color {
@@ -42,7 +52,11 @@ enum Section: String, CaseIterable, Identifiable {
         case .upload: Tint.upload
         case .jave: Tint.jave
         case .programs: Tint.jave
-        case .claude: Tint.claude
+        case .claude, .limits: Tint.claude
+        case .disk: Tint.disk
+        case .battery: Tint.battery
+        case .music: Tint.music
+        case .calendar: Tint.calendar
         }
     }
 
@@ -50,7 +64,8 @@ enum Section: String, CaseIterable, Identifiable {
     @MainActor static let available: [Section] = allCases.filter {
         switch $0 {
         case .jave: !demo && NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.mosama.jave") != nil
-        case .claude: FileManager.default.fileExists(atPath: NSHomeDirectory() + "/.claude/sessions")
+        case .battery: demo || Battery.read() != nil
+        case .claude, .limits: FileManager.default.fileExists(atPath: NSHomeDirectory() + "/.claude/sessions")
         default: true
         }
     }
@@ -75,6 +90,8 @@ final class Prefs {
         "com.blackmagic-design.DaVinciResolveLite", "org.blenderfoundation.blender", "fr.handbrake.HandBrake", "com.apple.Compressor",
         "com.apple.logic10", "com.obsproject.obs-studio", "com.adobe.Photoshop", "com.apple.dt.Xcode",
     ].compactMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0)?.path }
+    /// Notices he turned off.
+    var muted: Set<Notice.Kind> { didSet { if saves { d.set(muted.map(\.rawValue).sorted(), forKey: "muted") } } }
     var showEars: Bool { didSet { if saves { d.set(showEars, forKey: "showEars") } } }
 
     private init() {
@@ -82,10 +99,13 @@ final class Prefs {
         // JAVE's own card says more about it than the general one
         hidden = d.stringArray(forKey: "hidden").map { Set($0.compactMap(Section.init)) } ?? (Section.available.contains(.jave) ? [.programs] : [])
         watched = d.stringArray(forKey: "watched") ?? Array(Self.suggested.prefix(4))
+        muted = Set((d.stringArray(forKey: "muted") ?? []).compactMap(Notice.Kind.init))
         showEars = d.object(forKey: "showEars") as? Bool ?? true
     }
 
     func shows(_ s: Section) -> Bool { !hidden.contains(s) && Section.available.contains(s) }
+    func tells(_ k: Notice.Kind) -> Bool { !muted.contains(k) }
+    func toggle(_ k: Notice.Kind) { if muted.remove(k) == nil { muted.insert(k) } }
     func watch(_ path: String) { if let i = watched.firstIndex(of: path) { watched.remove(at: i) } else { watched.append(path) } }
     func toggle(_ s: Section) { if hidden.remove(s) == nil { hidden.insert(s) } }
 }
