@@ -19,27 +19,32 @@ public struct SystemSample: Equatable, Sendable {
     public var cores: [Double] = []      // efficiency cores first, the kernel's order
     public var ramApp: UInt64 = 0, ramWired: UInt64 = 0, ramCompressed: UInt64 = 0, ramCached: UInt64 = 0, swap: UInt64 = 0
     public var gpuMemory: UInt64?
+    public var batteryTemp: Double?
     public var ramFraction: Double { ramTotal == 0 ? 0 : Double(ramUsed) / Double(ramTotal) }
     public init() {}
 }
 
 public final class SystemReader {
     private var lastTicks: (busy: UInt64, total: UInt64)?
+    private var temps: (at: Date, t: ns_temps_t)?
     public init() {}
 
     public static let gpuCores = accelerator { IORegistryEntryCreateCFProperty($0, "gpu-core-count" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber }?.intValue
 
     /// `full` also reads what only the open panel shows.
-    public func read(full: Bool = true) -> SystemSample {
+    public func read(full: Bool = true, gpu wanted: Bool = false) -> SystemSample {
         var s = SystemSample()
         s.cpu = cpu()
         memory(&s)
-        guard full else { return s }
+        guard full else { if wanted { gpu(&s) }; return s }
         gpu(&s)
         s.cores = cores()
-        let t = ns_read_temps()
+        // well over a hundred sensors, asked one by one, for figures that move slowly
+        if temps.map({ Date().timeIntervalSince($0.at) > 4.5 }) ?? true { temps = (Date(), ns_read_temps()) }
+        let t = temps!.t
         func ok(_ v: Double) -> Double? { v > 0 ? v : nil }
         s.cpuTemp = ok(t.cpu); s.cpuTempMax = ok(t.cpu_max); s.gpuTemp = ok(t.gpu); s.ramTemp = ok(t.ram)
+        s.batteryTemp = ok(t.battery)
         return s
     }
 
@@ -61,6 +66,7 @@ public final class SystemReader {
     private static let page = UInt64(getpagesize())
 
     private var lastCores: [(busy: UInt64, total: UInt64)] = []
+    private var coresAt = Date.distantPast
 
     private func cores() -> [Double] {
         var n: natural_t = 0, info: processor_info_array_t?, count: mach_msg_type_number_t = 0
@@ -70,8 +76,10 @@ public final class SystemReader {
             let t = (0..<4).map { UInt64(UInt32(bitPattern: info[i * 4 + $0])) }   // user, system, idle, nice
             return (t[0] + t[1] + t[3], t.reduce(0, +))
         }
-        defer { lastCores = now }
-        guard lastCores.count == now.count else { return now.map { _ in 0 } }
+        // read only while the panel is open: an older reading would average over all the time it was shut
+        let fresh = Date().timeIntervalSince(coresAt) < 5
+        defer { lastCores = now; coresAt = Date() }
+        guard fresh, lastCores.count == now.count else { return now.map { _ in 0 } }
         return zip(now, lastCores).map { $0.total > $1.total && $0.busy >= $1.busy ? Double($0.busy - $1.busy) / Double($0.total - $1.total) : 0 }
     }
 
@@ -136,10 +144,14 @@ public final class NetworkReader {
     public private(set) var sent: UInt64 = 0
     /// Tests upload to a local server, so loopback has to count there.
     private let countLoopback = ProcessInfo.processInfo.environment["Q_COUNT_LOOPBACK"] == "1"
+    /// The Mac's hardware ports. Listing them walks the whole registry, so only when one comes or goes.
+    private var ports: (at: Date, names: Set<String>, all: [String: (name: String, wifi: Bool)])?
+    /// Which port carries the traffic, its name, speed and address: the open panel's business.
+    private var link: (at: Date, sample: NetworkSample)?
     public init() {}
 
-    public func read() -> NetworkSample {
-        var s = NetworkSample()
+    /// `full` looks at the connection every time; without it, only now and then, and the counters every time.
+    public func read(full: Bool = true) -> NetworkSample {
         var raw = [ns_if_t](repeating: ns_if_t(), count: 64)
         let n = Int(ns_interfaces(&raw, 64))
         var counters: [String: ns_if_t] = [:]
@@ -148,21 +160,58 @@ public final class NetworkReader {
         }
 
         // hardware ports only: a VPN's utun would count the same bytes twice
-        var ports: [String: (name: String, wifi: Bool)] = [:]
-        for i in SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? [] {
-            guard let bsd = SCNetworkInterfaceGetBSDName(i) as String?, bsd.hasPrefix("en") else { continue }
-            ports[bsd] = (SCNetworkInterfaceGetLocalizedDisplayName(i) as String? ?? bsd,
-                          SCNetworkInterfaceGetInterfaceType(i) == kSCNetworkInterfaceTypeIEEE80211)
+        let now = Date(), names = Set(counters.keys.filter { $0.hasPrefix("en") })
+        if ports.map({ $0.names != names || now.timeIntervalSince($0.at) > 120 }) ?? true {
+            var found: [String: (name: String, wifi: Bool)] = [:]
+            for i in SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? [] {
+                guard let bsd = SCNetworkInterfaceGetBSDName(i) as String?, bsd.hasPrefix("en") else { continue }
+                found[bsd] = (SCNetworkInterfaceGetLocalizedDisplayName(i) as String? ?? bsd,
+                              SCNetworkInterfaceGetInterfaceType(i) == kSCNetworkInterfaceTypeIEEE80211)
+            }
+            ports = (now, names, found)
+            link = nil
+        }
+        let ports = ports!.all
+        var s = link?.sample ?? NetworkSample()
+        if link.map({ full || now.timeIntervalSince($0.at) > 10 }) ?? true {
+            s = connection(ports, counters)
+            link = (now, s)
         }
 
+        let counted = counters.filter { ports[$0.key] != nil || (countLoopback && $0.key == "lo0") }.mapValues { (rx: $0.rx, tx: $0.tx) }
+        if let l = last {
+            let dt = max(now.timeIntervalSince(l.at), 0.1)
+            // no port carries more than its own speed: beyond that a fall is a reset, not a counter starting over.
+            // After a sleep the time between readings is long, and any fall would pass for one: a few seconds at most.
+            let moved = Self.moved(from: l.ports, to: counted) { port in
+                let baud = counters[port]?.baud ?? 0
+                return baud > 0 ? UInt64(Double(baud) / 8 * min(dt, 5) * 1.5) + 4_000_000 : 1 << 30
+            }
+            s.down = Double(moved.rx) / dt
+            s.up = Double(moved.tx) / dt
+            sent += moved.tx
+        }
+        last = (now, counted)
+        return s
+    }
+
+    private func connection(_ ports: [String: (name: String, wifi: Bool)], _ counters: [String: ns_if_t]) -> NetworkSample {
+        var s = NetworkSample()
         let store = SCDynamicStoreCreate(nil, "Q" as CFString, nil, nil)
         let global = store.flatMap { SCDynamicStoreCopyValue($0, "State:/Network/Global/IPv4" as CFString) } as? [String: Any]
         var primary = global?["PrimaryInterface"] as? String
         if let p = primary, ports[p] == nil {
-            s.vpn = true
+            s.vpn = ["utun", "ipsec", "ppp"].contains { p.hasPrefix($0) }      // a bridge or a VLAN is not one
+            // the port under it: the first service, in the Mac's own order, that has a way out
+            let order = (store.flatMap { SCDynamicStoreCopyValue($0, "Setup:/Network/Global/IPv4" as CFString) } as? [String: Any])?["ServiceOrder"] as? [String] ?? []
+            let routed = order.compactMap { id -> String? in
+                let v = store.flatMap { SCDynamicStoreCopyValue($0, "State:/Network/Service/\(id)/IPv4" as CFString) } as? [String: Any]
+                guard v?["Router"] != nil, let name = v?["InterfaceName"] as? String, ports[name] != nil else { return nil }
+                return name
+            }
             let keys = store.flatMap { SCDynamicStoreCopyKeyList($0, "State:/Network/Interface/en[0-9]+/IPv4" as CFString) } as? [String] ?? []
             let up = keys.compactMap { $0.split(separator: "/").dropLast().last.map(String.init) }.filter { ports[$0] != nil }
-            primary = up.first { ports[$0]?.wifi == false } ?? up.first
+            primary = routed.first ?? up.first { ports[$0]?.wifi == false } ?? up.first
         }
         if let p = primary, let port = ports[p] {
             s.link = port.wifi ? .wifi : .cable
@@ -176,26 +225,28 @@ public final class NetworkReader {
                 if w.transmitRate() > 0 { s.linkSpeed = w.transmitRate() * 1_000_000 }
             }
         }
-
-        let now = Date(), counted = counters.filter { ports[$0.key] != nil || (countLoopback && $0.key == "lo0") }.mapValues { (rx: $0.rx, tx: $0.tx) }
-        if let l = last {
-            let moved = Self.moved(from: l.ports, to: counted), dt = max(now.timeIntervalSince(l.at), 0.1)
-            s.down = Double(moved.rx) / dt
-            s.up = Double(moved.tx) / dt
-            sent += moved.tx
-        }
-        last = (now, counted)
         return s
     }
 }
 
 extension NetworkReader {
     /// Port by port: an adapter that was plugged in, pulled out or reset must not hide or invent traffic of the others.
-    static func moved(from old: [String: (rx: UInt64, tx: UInt64)], to new: [String: (rx: UInt64, tx: UInt64)]) -> (rx: UInt64, tx: UInt64) {
+    static func moved(from old: [String: (rx: UInt64, tx: UInt64)], to new: [String: (rx: UInt64, tx: UInt64)],
+                      most: (String) -> UInt64 = { _ in 1 << 30 }) -> (rx: UInt64, tx: UInt64) {
         new.reduce(into: (rx: UInt64(0), tx: UInt64(0))) { sum, port in
-            guard let o = old[port.key], port.value.rx >= o.rx, port.value.tx >= o.tx else { return }
-            sum.rx += port.value.rx - o.rx; sum.tx += port.value.tx - o.tx
+            guard let o = old[port.key] else { return }
+            let top = most(port.key)
+            sum.rx += step(o.rx, port.value.rx, most: top); sum.tx += step(o.tx, port.value.tx, most: top)
         }
+    }
+
+    /// Each direction by itself. macOS starts a counter over every 4 GB, which is not a reset: only a fall that the
+    /// wrap does not explain counts as nothing.
+    static func step(_ old: UInt64, _ new: UInt64, most: UInt64 = 1 << 30) -> UInt64 {
+        if new >= old { return new - old }
+        guard old <= UInt64(UInt32.max) else { return 0 }
+        let wrapped = new + (1 << 32) - old
+        return wrapped <= most ? wrapped : 0
     }
 }
 

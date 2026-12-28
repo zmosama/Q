@@ -2,7 +2,8 @@ import Foundation
 
 // Numbers and times as text.
 
-func percent(_ v: Double) -> String { "\(Int((min(1, max(0, v)) * 100 + 1e-6).rounded(.down)))%" }
+/// Wrapped so that the sign stays after the number inside an Arabic sentence, as `speed` does for its unit.
+func percent(_ v: Double) -> String { "\u{2066}\(Int((min(1, max(0, v)) * 100 + 1e-6).rounded(.down)))%\u{2069}" }
 func gigabytes(_ b: UInt64) -> String { String(format: "%.0f", Double(b) / 1_073_741_824) }
 func bytes(_ b: Int64) -> String { b >= 1_000_000_000 ? String(format: "%.2f GB", Double(b) / 1e9) : String(format: "%.0f MB", Double(b) / 1e6) }
 func speed(_ v: Double) -> String {
@@ -10,6 +11,8 @@ func speed(_ v: Double) -> String {
     return "\u{2066}\(s)\u{2069}"        // keeps the unit after the number in Arabic text
 }
 func shortSpeed(_ v: Double) -> String { v >= 9.95e6 ? String(format: "%.0f MB/s", v / 1e6) : v >= 1e6 ? String(format: "%.1f MB/s", v / 1e6) : String(format: "%.0f KB/s", v / 1e3) }
+/// For beside the notch, where there is room for four characters.
+func tinySpeed(_ v: Double) -> String { v >= 9.95e6 ? String(format: "%.0fM", v / 1e6) : v >= 1e6 ? String(format: "%.1fM", v / 1e6) : String(format: "%.0fK", v / 1e3) }
 func linkSpeed(_ b: Double) -> String { b >= 1e9 ? String(format: "%g Gb/s", (b / 1e8).rounded() / 10) : String(format: "%.0f Mb/s", b / 1e6) }
 func clock(_ t: TimeInterval) -> String {
     let s = Int(max(0, t))

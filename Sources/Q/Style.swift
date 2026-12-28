@@ -106,19 +106,29 @@ struct Spark: View {
     var top: Double
     var body: some View {
         let rtl = Prefs.shared.language == .ar
-        Canvas { ctx, size in
-            for (values, color) in series where values.count > 1 {
-                var p = Path()
-                for (i, v) in values.reversed().enumerated() {
-                    let pt = CGPoint(x: size.width * (rtl ? CGFloat(i) / 59 : 1 - CGFloat(i) / 59), y: (size.height - 1.5) * (1 - min(1, v / top)) + 0.75)
-                    i == 0 ? p.move(to: pt) : p.addLine(to: pt)
-                }
-                ctx.stroke(p, with: .color(color), style: StrokeStyle(lineWidth: 1.5, lineJoin: .round))
+        ZStack {
+            ForEach(Array(series.enumerated()), id: \.offset) { _, s in
+                SparkLine(values: s.0, top: top, rtl: rtl).stroke(s.1, style: StrokeStyle(lineWidth: 1.5, lineJoin: .round))
             }
         }
-        .frame(maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .environment(\.layoutDirection, .leftToRight)
         .accessibilityHidden(true)
+    }
+}
+
+/// A shape and not a Canvas: a Canvas redrawn every second held a quarter of a gigabyte of graphics memory.
+struct SparkLine: Shape {
+    var values: [Double], top: Double, rtl: Bool
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        guard values.count > 1, top > 0 else { return p }
+        for (i, v) in values.reversed().enumerated() {
+            let x = r.width * (rtl ? CGFloat(i) / 59 : 1 - CGFloat(i) / 59)
+            let pt = CGPoint(x: r.minX + x, y: r.minY + (r.height - 1.5) * (1 - min(1, max(0, v / top))) + 0.75)
+            i == 0 ? p.move(to: pt) : p.addLine(to: pt)
+        }
+        return p
     }
 }
 
@@ -146,10 +156,68 @@ struct AppIcon: View {
 
 extension View {
     /// A click opens this card up to fill the panel.
-    @MainActor func opens(_ s: Section, _ model: Model) -> some View {
+    @MainActor func opens(_ s: Section, _ model: Model, pin: Bool = true) -> some View {
         contentShape(Rectangle()).onTapGesture { model.focus = s }
             .accessibilityAddTraits(.isButton)
             .accessibilityHint(tr("Shows more", "يعرض تفاصيل أكتر"))
+            .modifier(PinBadge(section: s, shown: pin && Section.pinnable.contains(s)))
+    }
+}
+
+/// The mark on a card's corner that keeps its figure beside the closed notch. It shows while the pointer is on the card, and stays once set.
+/// The time since a moment, counting by itself: what it is drawn from may not change for minutes.
+struct Elapsed: View {
+    var since: Date
+    var body: some View { TimelineView(.periodic(from: .now, by: 1)) { _ in Text(verbatim: clock(Date().timeIntervalSince(since))) } }
+}
+
+struct PinBadge: ViewModifier {
+    var section: Section, shown: Bool
+    @State private var over = false
+    func body(content: Content) -> some View {
+        let prefs = Prefs.shared, on = prefs.pinned.contains(section)
+        content.overlay(alignment: .topTrailing) {
+            if shown, on || over {
+                Button { prefs.pin(section) } label: {
+                    Image(systemName: on ? "pin.fill" : "pin").font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(on ? Color.black.opacity(0.8) : Ink.secondary)
+                        .frame(width: 20, height: 20)
+                        .background(on ? section.tint : Ink.card, in: Circle())
+                        .overlay(Circle().strokeBorder(on ? Color.clear : Ink.track, lineWidth: 1))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .offset(x: 6, y: -6)
+                .transition(.opacity)
+                .accessibilityLabel(tr("Keep beside the notch", "خلّيه ظاهر جنب النوتش"))
+                .accessibilityAddTraits(on ? .isSelected : [])
+            }
+        }
+        .onHover { over = $0 }
+        .animation(.easeOut(duration: 0.15), value: over)
+    }
+}
+
+/// A button that does something once. `strong` is the one the card is asking for.
+struct Push: View {
+    var title: String
+    var icon: String?
+    var tint: Color
+    var strong = false
+    var action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if let icon { Image(systemName: icon).font(.system(size: 10, weight: .bold)) }
+                Text(title).font(.system(size: 12, weight: .semibold)).fixedSize()
+            }
+            .foregroundStyle(strong ? Color.black.opacity(0.85) : Ink.primary)
+            .padding(.horizontal, 11).frame(height: 30)
+            .background(strong ? tint : tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(strong ? Color.clear : Ink.track, lineWidth: 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 

@@ -1,5 +1,6 @@
 import AppKit
 import CoreLocation
+import QCore
 import ServiceManagement
 import SwiftUI
 
@@ -23,14 +24,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if demo { model.loadDemo() } else {
             model.start()
             if args.contains("--notices") { Task { try? await Task.sleep(for: .seconds(3)); model.tell(Model.demoNotices) } }
-            if Bundle.main.bundlePath.hasPrefix("/Applications/") {
+            // an installed copy: the Mac's Applications folder or his own, not a build folder or a disk image
+            let path = Bundle.main.bundlePath
+            if path.hasPrefix("/Applications/") || path.hasPrefix(NSHomeDirectory() + "/Applications/") {
                 openAtLoginOnFirstRun()
                 // macOS asks once; without it only the Wi-Fi network's name is missing
                 if location.authorizationStatus == .notDetermined { NSApp.activate(ignoringOtherApps: true); location.requestWhenInUseAuthorization() }
                 if Prefs.shared.shows(.calendar), model.agenda.access == .unknown { model.agenda.ask() }
             }
         }
-        if args.contains("--open") { controller.pinned = true; controller.open() }
+        // a test's own feed is tried in --demo too, which asks macOS for nothing
+        if !demo || ProcessInfo.processInfo.environment["Q_UPDATE_FEED"] != nil {
+            model.updater.tell = { [weak model] in model?.tell($0) }
+            model.updater.start()
+        }
+        if args.contains("--open") { controller.pinned = true; controller.open(); model.compact = false }
         if let i = args.firstIndex(of: "--selftest"), i + 1 < args.count {
             Task { await selftest(URL(fileURLWithPath: args[i + 1])) }
         }
@@ -58,7 +66,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.clickNotch()
         controller.pinned = true      // someone may click elsewhere meanwhile
         try? await Task.sleep(for: .seconds(3))
-        report("click 1"); controller.snapshot(to: dir.appendingPathComponent("open.png"))
+        report("click 1"); controller.snapshot(to: dir.appendingPathComponent("compact.png"))
+        controller.scrolled(30, began: true, at: 1); print("pulled down, compact:", model.compact)
+        controller.scrolled(-40, began: true, at: 2); print("pushed up, compact:", model.compact)
+        model.compact = false
+        try? await Task.sleep(for: .seconds(1.2))
+        report("opened in full, compact \(model.compact)"); controller.snapshot(to: dir.appendingPathComponent("open.png"))
         for f in Section.available {
             model.focus = f
             try? await Task.sleep(for: .seconds([.cpu, .gpu, .ram, .disk].contains(f) ? 2 : 0.8))
@@ -86,7 +99,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.settings = false
         try? await Task.sleep(for: .seconds(0.8))
         controller.snapshot(to: dir.appendingPathComponent("arabic.png"))
-        Prefs.shared.language = was; Prefs.shared.hidden = hid
+        let notes = "### New\n- A short panel first: the vital figures and what is going on now\n- Pin any card's figure beside the notch\n<!-- ar -->\n### الجديد\n- شاشة صغيرة الأول: الأرقام المهمة واللي شغال دلوقتي\n- ثبّت رقم أي مربع جنب النوتش"
+        model.updater.available = Release(version: Version("9.9")!, notes: notes, download: Release.page, size: 1)
+        try? await Task.sleep(for: .seconds(0.8))
+        controller.snapshot(to: dir.appendingPathComponent("update-ar.png"))
+        Prefs.shared.language = was
+        try? await Task.sleep(for: .seconds(0.8))
+        controller.snapshot(to: dir.appendingPathComponent("update.png"))
+        model.changelog = true
+        try? await Task.sleep(for: .seconds(0.8))
+        controller.snapshot(to: dir.appendingPathComponent("changelog.png"))
+        model.changelog = false; model.compact = true
+        try? await Task.sleep(for: .seconds(1))
+        controller.snapshot(to: dir.appendingPathComponent("compact-update.png"))
+        model.updater.available = nil
+        let pins = Prefs.shared.pinned
+        Prefs.shared.hidden = hid
+        controller.pinned = false; controller.close()
+        for (i, set) in [[Section.net], [.cpu, .net], [.cpu, .ram, .net, .battery]].enumerated() {
+            Prefs.shared.pinned = Set(set)
+            try? await Task.sleep(for: .seconds(1.2))
+            controller.snapshot(to: dir.appendingPathComponent("pinned-\(i + 1).png"))
+        }
+        controller.pinned = true; controller.open(); model.compact = false
+        try? await Task.sleep(for: .seconds(1.2))
+        controller.snapshot(to: dir.appendingPathComponent("open-pinned.png"))
+        Prefs.shared.pinned = pins; Prefs.shared.language = .ar; model.settings = true
+        try? await Task.sleep(for: .seconds(0.8))
+        controller.snapshot(to: dir.appendingPathComponent("settings-ar.png"))
+        Prefs.shared.language = was; model.settings = false
         controller.clickNotch()
         try? await Task.sleep(for: .seconds(1))
         report("click 2")

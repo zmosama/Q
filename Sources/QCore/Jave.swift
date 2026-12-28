@@ -112,8 +112,10 @@ public final class JaveClient: @unchecked Sendable {
         } catch let e as URLError where e.code == .cannotConnectToHost {
             last = JaveStatus()          // JAVE is closed
             return last
+        } catch let e as URLError where e.code == .timedOut {
+            return last                  // busy with a heavy render: what it last said still stands, however long it takes
         } catch {}
-        misses += 1                      // busy (a heavy render): keep what it last said for a while
+        misses += 1                      // an answer that is not JAVE's: keep what it last said for a while
         if misses > 10 { last = JaveStatus() }
         return last
     }

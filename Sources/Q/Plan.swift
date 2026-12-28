@@ -14,9 +14,13 @@ final class Plan {
     var signInFailed = false
     @ObservationIgnored private var asked = Date.distantPast
     @ObservationIgnored private var login: Process?
+    /// Each sign-in has a number, so the end of one he cancelled is not taken for the end of the next.
+    @ObservationIgnored private var attempt = 0
+    /// The figures are old and a newer answer could not be had.
+    var stale: Bool { problem != nil && (limits.map { -$0.updated.timeIntervalSinceNow > 600 } ?? false) }
 
     func refresh(olderThan age: TimeInterval) {
-        if Prefs.shared.shows(.limits), -asked.timeIntervalSinceNow > age { ask() }
+        if Prefs.shared.shows(.limits) || Prefs.shared.pinned.contains(.limits), -asked.timeIntervalSinceNow > age { ask() }
     }
 
     func ask() {
@@ -31,37 +35,45 @@ final class Plan {
 
     func signIn() {
         guard !demo, !signingIn else { return }
+        attempt += 1
+        let mine = attempt
         login = ClaudeUsage.signIn { [weak self] ok in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                signInFailed = !ok && signingIn         // not when he cancelled
-                signingIn = false; login = nil
                 if ok { ask() }
+                guard mine == attempt else { return }   // he cancelled this one, and may have started another
+                signInFailed = !ok
+                signingIn = false; login = nil
             }
         }
         signingIn = login != nil
         signInFailed = !signingIn
     }
 
-    func cancelSignIn() { signingIn = false; login?.terminate() }
+    func cancelSignIn() { attempt += 1; signingIn = false; login?.terminate(); login = nil }
 }
 
 struct LimitsCard: View {
     var plan: Plan
     var body: some View {
         let l = plan.limits, now = max(l?.session?.now() ?? 0, l?.week?.now() ?? 0)
-        SmallCard(section: .limits, value: l?.session.map { percent($0.now()) } ?? "", level: now >= 0.95 ? 2 : now >= 0.8 ? 1 : 0, fraction: l?.session?.now()) {
+        // a window that has started over since the last answer: its figure is not known, and it is not nought
+        let gone = plan.stale && (l?.session?.resets.map { $0 <= Date() } ?? false)
+        SmallCard(section: .limits, value: gone ? "—" : l?.session.map { percent($0.now()) } ?? "", level: now >= 0.95 ? 2 : now >= 0.8 ? 1 : 0,
+                  fraction: gone ? nil : l?.session?.now()) {
             if let l {
                 HStack(spacing: 4) {
-                    if let r = l.session?.resets, r > Date() { Text(tr("Resets \(dayTime(r))", "بترجع \(dayTime(r))")) } else { Text(tr("5 hours", "5 ساعات")) }
+                    if plan.stale { Text(tr("As of \(ago(l.updated))", "آخر تحديث \(ago(l.updated))")).foregroundStyle(Ink.warning) }
+                    else if let r = l.session?.resets, r > Date() { Text(tr("Resets \(dayTime(r))", "بترجع \(dayTime(r))")) } else { Text(tr("5 hours", "5 ساعات")) }
                     Spacer(minLength: 2)
                     if let w = l.week { Text(tr("Week \(percent(w.now()))", "الأسبوع \(percent(w.now()))")) }
                 }
             } else {
                 switch plan.problem {
                 case nil: Text(tr("Asking Claude Code…", "بسأل Claude Code…"))
-                case .signedOut: Text(tr("Claude Code is not signed in", "Claude Code مش مسجّل دخول"))
-                case .noClaudeCode: Text(tr("Needs Claude Code", "محتاج Claude Code"))
+                case .signedOut: Text(tr("Claude Code is not signed in", "\u{200F}Claude Code مش مسجّل دخول"))
+                case .noPlan: Text(tr("This account has no plan limits", "الحساب ده مالوش حدود باقة"))
+                case .noClaudeCode: Text(tr("Could not find Claude Code", "مش لاقي Claude Code"))
                 default: Text(tr("Could not read them", "ماقدرتش أقراها"))
                 }
             }
@@ -102,8 +114,13 @@ struct LimitsDetail: View {
                     again
                 }
             }
+        case .noPlan:
+            note(tr("Claude Code is signed in with an account that has no plan limits: an API key or a Console account. There is nothing to show here.",
+                    "‏Claude Code داخل بحساب مالوش حدود باقة: مفتاح API أو حساب Console. مفيش حاجة تتعرض هنا."))
+            again
         case .noClaudeCode:
-            note(tr("Q asks Claude Code for these figures, and it is not installed on this Mac.", "‏Q بيسأل Claude Code عن الأرقام دي، وهو مش متسطب على الماك ده."))
+            note(tr("Q asks Claude Code for these figures, and could not find the claude command on this Mac.", "‏Q بيسأل Claude Code عن الأرقام دي، ومش لاقي أمر claude على الماك ده."))
+            again
         default:
             note(tr("Claude Code did not give the figures this time.", "‏Claude Code ما ادّاش الأرقام المرة دي."))
             again

@@ -40,8 +40,14 @@ public final class UploadTracker {
         var firstSeen: Date, lastSeen: Date
         var lastOffset: Int64, lastAt: Date
         var movedAt: Date
+        var netAt: UInt64                // the Mac's sent bytes at the last scan
+        var busyAt: Date                 // when the Mac last sent more than a trickle
         var lower = 0                    // consecutive scans below the furthest point
         var shown = false
+        var wasEstimated = false
+        /// Read before the base was taken (the first chunk is read before the first scan sees the file), so perhaps
+        /// not sent yet: `net` has to cover it too before the upload is over.
+        var owed: Int64 = 0
         var endedAt: Date?
 
         mutating func end(_ phase: Upload.Phase, _ now: Date) {
@@ -67,23 +73,27 @@ public final class UploadTracker {
                 if let old = tracks[k], old.up.phase == .done, f.offset >= old.up.sent { continue }   // still open after the end
                 tracks[k] = Track(up: Upload(path: f.path, app: f.app, size: f.size, sent: f.offset),
                                   baseOffset: f.offset, baseSent: netSent, firstSeen: now, lastSeen: now,
-                                  lastOffset: f.offset, lastAt: now, movedAt: now)
+                                  lastOffset: f.offset, lastAt: now, movedAt: now, netAt: netSent, busyAt: now, owed: f.offset)
                 continue
             }
+            let gap = now.timeIntervalSince(t.lastSeen)
             t.lastSeen = now
             t.up.size = f.size
             var offset = f.offset
             // a read position that never moves while plenty leaves the Mac: this app hides it
-            let sinceStart = Int64(netSent - t.baseSent)
-            t.up.estimated = f.dedicated && offset == t.baseOffset && offset < f.size
-                && now.timeIntervalSince(t.firstSeen) > 5 && sinceStart > 1_000_000
+            // (a copy to another disk looks the same from here, so a trickle of other traffic is not enough to begin).
+            // Once begun it stays an estimate through a stall: the average falling is not the upload starting over.
+            let sinceStart = Int64(netSent - t.baseSent), age = now.timeIntervalSince(t.firstSeen)
+            let hides = f.dedicated && offset == t.baseOffset && offset < f.size
+            t.up.estimated = hides && (t.wasEstimated || age > 5 && sinceStart > 1_000_000 && Double(sinceStart) / age >= 100_000)
+            t.wasEstimated = t.up.estimated
             if t.up.estimated {
                 offset = max(t.up.sent, min(t.baseOffset + sinceStart, f.size * 99 / 100))
             } else if offset < t.up.sent {
                 t.lower += 1
                 if t.lower >= 4 {        // really started over (a retry, or a checksum pass came first)
                     t.lower = 0; t.up.sent = offset; t.baseOffset = offset; t.baseSent = netSent
-                    t.lastOffset = offset; t.lastAt = now; t.shown = false; t.up.speed = 0
+                    t.lastOffset = offset; t.lastAt = now; t.shown = false; t.up.speed = 0; t.owed = offset
                 } else { offset = t.up.sent }
             } else { t.lower = 0 }
 
@@ -93,21 +103,36 @@ public final class UploadTracker {
                 t.up.speed = t.up.speed == 0 ? v : t.up.speed * 0.7 + v * 0.3
                 t.lastOffset = max(offset, t.lastOffset); t.lastAt = now
             }
-            if offset > t.up.sent { t.movedAt = now }
+            // an estimate moves with every byte the Mac sends, so a trickle of other traffic is not movement
+            let busy = Double(netSent - t.netAt) > 50_000 * max(0.2, gap)
+            if offset > t.up.sent, !t.up.estimated || busy { t.movedAt = now }
+            if busy { t.busyAt = now }
+            t.netAt = netSent
+            // stalled, not sending a chunk it has already read: no guess at the time left
+            if now.timeIntervalSince(t.movedAt) > 4, now.timeIntervalSince(t.busyAt) > 4 { t.up.speed = 0 }
             t.up.sent = max(t.up.sent, offset)
             let net = Int64(netSent - t.baseSent), moved = t.up.sent - t.baseOffset
             // two thirds of what was read has left the Mac; the first few MB sit in socket buffers
             if moved > 0, net * 3 >= (moved - 8_000_000) * 2, net > 200_000 { t.shown = true }
             else if net * 3 < (moved - 8_000_000) { t.shown = false }
-            // read to the end and quiet since: some apps keep the file open long after
-            if t.shown, t.up.sent >= t.up.size, now.timeIntervalSince(t.movedAt) > Self.gone { t.end(.done, now) }
+            // read to the end and quiet since: some apps keep the file open long after. Reading can run ahead of the
+            // network, so the bytes must have left too, or the Mac must have stopped sending. After a minute, nearly all.
+            let still = now.timeIntervalSince(t.movedAt), quiet = now.timeIntervalSince(t.busyAt) > Self.gone
+            let left = moved + t.owed - net
+            if t.shown, t.up.sent >= t.up.size, still > Self.gone, left <= 0 || quiet || (still > 60 && left <= 8_000_000) { t.end(.done, now) }
+            // read part of the way, left open for minutes, and the Mac has stopped sending (a chunk read long ago can
+            // still be on its way out): whatever the Mac sends later is not this file
+            else if t.shown, !t.up.estimated, t.up.sent < t.up.size, still > 120, quiet {
+                t.shown = false; t.owed = max(0, left); t.baseOffset = t.up.sent; t.baseSent = netSent
+            }
             tracks[k] = t
         }
         for (k, var t) in tracks where seen[k] == nil {
             if let e = t.endedAt {
                 if now.timeIntervalSince(e) > Self.keep { tracks[k] = nil }
             } else if now.timeIntervalSince(t.lastSeen) > Self.gone {
-                if !t.shown { tracks[k] = nil; continue }
+                // an estimate is not sure enough to say that an upload broke off
+                if !t.shown || (t.up.estimated && t.up.progress < 0.985) { tracks[k] = nil; continue }
                 t.end(t.up.progress >= 0.985 ? .done : .stopped, now)
                 tracks[k] = t
             }

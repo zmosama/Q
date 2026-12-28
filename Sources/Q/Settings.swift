@@ -28,8 +28,15 @@ struct SettingsCard: View {
                 }
                 group(tr("Tell me beside the notch when", "يقولي جنب النوتش لما")) {
                     Flow {
-                        ForEach(Notice.Kind.allCases.filter { Section.available.contains($0.section) }, id: \.self) { k in
-                            Chip(title: tr(k.title), icon: "bell", tint: k.section.tint, on: prefs.tells(k)) { prefs.toggle(k) }
+                        ForEach(Notice.Kind.allCases.filter { $0.section.map(Section.available.contains) ?? true }, id: \.self) { k in
+                            Chip(title: tr(k.title), icon: "bell", tint: k.section?.tint ?? Tint.cpu, on: prefs.tells(k)) { prefs.toggle(k) }
+                        }
+                    }
+                }
+                group(tr("Always beside the notch", "ثابت جنب النوتش")) {
+                    Flow {
+                        ForEach(Section.pinnable) { s in
+                            Chip(title: tr(s.title), icon: "pin", tint: s.tint, on: prefs.pinned.contains(s)) { prefs.pin(s) }
                         }
                     }
                 }
@@ -48,15 +55,37 @@ struct SettingsCard: View {
                     HStack(spacing: 8) {
                         Chip(title: tr("Activity beside the notch", "النشاط جنب النوتش"), tint: Tint.cpu, on: prefs.showEars) { prefs.showEars.toggle() }
                         Chip(title: tr("Open at login", "يفتح مع تشغيل الماك"), tint: Tint.cpu, on: atLogin, action: toggleLogin)
+                        Chip(title: tr("Open small first", "يفتح صغير الأول"), tint: Tint.cpu, on: prefs.smallFirst) { prefs.smallFirst.toggle() }
                         Spacer()
                         Chip(title: tr("Quit", "إقفال البرنامج"), tint: Ink.critical, on: false) { NSApp.terminate(nil) }
                     }
+                    updates
                     if loginError {
                         Text(tr("macOS did not allow it. Check System Settings > General > Login Items.", "الماك ما وافقش. راجع System Settings > General > Login Items."))
                             .font(.system(size: 11)).foregroundStyle(Ink.warning)
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder private var updates: some View {
+        let u = model.updater
+        HStack(spacing: 8) {
+            Chip(title: tr("Check for updates", "يدوّر على تحديثات"), tint: Tint.cpu, on: prefs.checksUpdates) { prefs.checksUpdates.toggle() }
+            if let r = u.available {
+                Push(title: tr("Q \(r.version) is out", "نسخة \u{2068}Q \(r.version)\u{2069} نزلت"), icon: "arrow.down", tint: Tint.upload, strong: true) { model.changelog = true }
+            } else {
+                Push(title: u.stage == .checking ? tr("Checking…", "بشوف…") : tr("Check now", "شوف دلوقتي"), icon: "arrow.clockwise", tint: Tint.cpu) { Task { await u.check(byHand: true) } }
+            }
+            Push(title: tr("What's new", "إيه الجديد"), icon: "list.bullet", tint: Tint.cpu) { model.changelog = true }
+            Spacer()
+            VStack(alignment: .trailing, spacing: 1) {
+                if let c = Updater.current { Text(verbatim: "Q \(c)").font(.system(size: 12, weight: .semibold)) }
+                if u.checkFailed { Text(tr("Could not reach GitHub", "ماقدرتش أوصل لـ GitHub")).foregroundStyle(Ink.warning) }
+                else if u.available == nil, u.checked != nil { Text(tr("Up to date", "آخر نسخة")).foregroundStyle(Ink.good) }
+            }
+            .font(.system(size: 11)).foregroundStyle(Ink.secondary)
         }
     }
 

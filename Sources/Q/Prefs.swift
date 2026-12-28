@@ -60,13 +60,24 @@ enum Section: String, CaseIterable, Identifiable {
         }
     }
 
+    /// Cards that have one figure worth keeping beside the closed notch.
+    @MainActor static var pinnable: [Section] { available.filter { ![.apps, .programs, .music].contains($0) } }
+
     /// Sections this Mac has something to show for: JAVE is one person's video editor, and not everyone has Claude.
-    @MainActor static let available: [Section] = allCases.filter {
-        switch $0 {
-        case .jave: !demo && NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.mosama.jave") != nil
-        case .battery: demo || Battery.read() != nil
-        case .claude, .limits: FileManager.default.fileExists(atPath: NSHomeDirectory() + "/.claude/sessions")
-        default: true
+    @MainActor static private(set) var available: [Section] = find()
+    @MainActor private static let hasBattery = demo || Battery.read() != nil
+
+    /// Looked at again each time the panel opens: Claude Code or JAVE may have been installed since Q started.
+    @MainActor static func look() { let now = find(); if now != available { available = now } }
+
+    @MainActor private static func find() -> [Section] {
+        allCases.filter {
+            switch $0 {
+            case .jave: !demo && NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.mosama.jave") != nil
+            case .battery: hasBattery
+            case .claude, .limits: FileManager.default.fileExists(atPath: NSHomeDirectory() + "/.claude/sessions")
+            default: true
+            }
         }
     }
 }
@@ -93,6 +104,11 @@ final class Prefs {
     /// Notices he turned off.
     var muted: Set<Notice.Kind> { didSet { if saves { d.set(muted.map(\.rawValue).sorted(), forKey: "muted") } } }
     var showEars: Bool { didSet { if saves { d.set(showEars, forKey: "showEars") } } }
+    /// Cards whose figure stays beside the closed notch.
+    var pinned: Set<Section> { didSet { if saves { d.set(pinned.map(\.rawValue).sorted(), forKey: "pinned") } } }
+    /// A click opens the short panel first; the arrow or a scroll opens all of it.
+    var smallFirst: Bool { didSet { if saves { d.set(smallFirst, forKey: "smallFirst") } } }
+    var checksUpdates: Bool { didSet { if saves { d.set(checksUpdates, forKey: "checkUpdates") } } }
 
     private init() {
         language = d.string(forKey: "language").flatMap(Language.init) ?? .en
@@ -101,6 +117,9 @@ final class Prefs {
         watched = d.stringArray(forKey: "watched") ?? Array(Self.suggested.prefix(4))
         muted = Set((d.stringArray(forKey: "muted") ?? []).compactMap(Notice.Kind.init))
         showEars = d.object(forKey: "showEars") as? Bool ?? true
+        pinned = Set((d.stringArray(forKey: "pinned") ?? []).compactMap(Section.init))
+        smallFirst = d.object(forKey: "smallFirst") as? Bool ?? true
+        checksUpdates = d.object(forKey: "checkUpdates") as? Bool ?? true
     }
 
     func shows(_ s: Section) -> Bool { !hidden.contains(s) && Section.available.contains(s) }
@@ -108,6 +127,7 @@ final class Prefs {
     func toggle(_ k: Notice.Kind) { if muted.remove(k) == nil { muted.insert(k) } }
     func watch(_ path: String) { if let i = watched.firstIndex(of: path) { watched.remove(at: i) } else { watched.append(path) } }
     func toggle(_ s: Section) { if hidden.remove(s) == nil { hidden.insert(s) } }
+    func pin(_ s: Section) { if pinned.remove(s) == nil { pinned.insert(s) } }
 }
 
 @MainActor func tr(_ en: String, _ ar: String) -> String { Prefs.shared.language == .en ? en : ar }

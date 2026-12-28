@@ -22,41 +22,83 @@ public struct ClaudeSession: Identifiable, Equatable, Sendable {
 public final class ClaudeReader {
     private let root: URL
     private var transcripts: [String: URL] = [:]
+    /// A session that has not written its transcript yet: when it was last looked for, and how many times.
+    private var missing: [String: (at: Date, times: Int)] = [:]
+    /// The last thing each session was asked: its name when it has none of its own, also once the turn is over.
+    private var requests: [String: String] = [:]
     private var cache: [String: (mtime: Date, activity: Activity)] = [:]
-    struct Activity: Equatable { var action = Phrase("", ""), detail = "", request = "" }
+    /// Session files as last read: most ticks none of them has changed.
+    private var files: [String: (stamp: Date, size: Int, fields: [String: Any]?)] = [:]
+    /// What each session was last said to be doing.
+    private var states: [String: ClaudeSession.State] = [:]
+    struct Activity: Equatable { var action = Phrase("", ""), detail = "", request = ""; var pending = 0 }
 
-    public init() {
-        root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["Q_CLAUDE_HOME"] ?? NSHomeDirectory() + "/.claude")
+    public init(root: URL? = nil) {
+        self.root = root ?? URL(fileURLWithPath: ProcessInfo.processInfo.environment["Q_CLAUDE_HOME"] ?? NSHomeDirectory() + "/.claude")
     }
 
     /// `full` also reads what each working session is doing.
     public func read(full: Bool = true) -> [ClaudeSession] {
         let dir = root.appendingPathComponent("sessions")
-        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
-        return files.filter { $0.pathExtension == "json" }.compactMap { session($0, full) }.sorted {
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
+        let found = ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys)) ?? []).filter { $0.pathExtension == "json" }
+        if files.count > found.count { files = files.filter { name, _ in found.contains { $0.lastPathComponent == name } } }
+        let all = found.compactMap { session($0, full) }
+        states = Dictionary(all.map { ($0.id, $0.state) }, uniquingKeysWith: { a, _ in a })
+        if requests.count > states.count { requests = requests.filter { states[$0.key] != nil } }
+        if missing.count > states.count { missing = missing.filter { states[$0.key] != nil } }
+        return all.sorted {
             let r: (ClaudeSession.State) -> Int = { $0 == .waiting ? 0 : $0 == .working ? 1 : 2 }
             return r($0.state) != r($1.state) ? r($0.state) < r($1.state) : $0.since > $1.since
         }
     }
 
+    private func fields(_ url: URL) -> [String: Any]? {
+        let v = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        let stamp = v?.contentModificationDate ?? .distantPast, size = v?.fileSize ?? -1, name = url.lastPathComponent
+        if let f = files[name], f.stamp == stamp, f.size == size, v != nil { return f.fields }
+        let o = (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        files[name] = (stamp, size, o)
+        return o
+    }
+
     private func session(_ url: URL, _ full: Bool) -> ClaudeSession? {
-        guard let d = try? Data(contentsOf: url), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-              let pid = (o["pid"] as? NSNumber)?.int32Value, let id = o["sessionId"] as? String else { return nil }
+        guard let o = fields(url), let pid = (o["pid"] as? NSNumber)?.int32Value, let id = o["sessionId"] as? String else { return nil }
         func date(_ k: String) -> Date? { (o[k] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue / 1000) } }
         // the file outlives a crash, and pids are reused: this process must be the one that wrote it
         let started = ns_pid_start(pid)
         guard started > 0, let wrote = date("startedAt"), Double(started) <= wrote.timeIntervalSince1970 + 5 else { return nil }
 
-        let status = o["status"] as? String ?? "idle"
-        let state: ClaudeSession.State = status == "idle" ? .idle : status.contains("wait") ? .waiting : .working
+        let was = states[id]
+        var state = Self.state(o["status"] as? String ?? "idle", waitingFor: o["waitingFor"] as? String, was: was)
+        // a dialog found open at the first look, with no telling what came before: Claude's only if a call of its is unanswered
+        if was == nil, state == .waiting, o["waitingFor"] as? String == "dialog open", (activity(id)?.pending ?? 0) == 0 { state = .idle }
         let cwd = o["cwd"] as? String ?? ""
         if cwd == ClaudeUsage.folder.path { return nil }        // Q's own question about the limits
-        var s = ClaudeSession(id: id, name: o["name"] as? String ?? "", folder: Self.folder(cwd), state: state,
+        // a name Claude Code made up from the folder ("vq-a3") says less than what was asked
+        let name = o["nameSource"] as? String == "derived" ? "" : o["name"] as? String ?? ""
+        var s = ClaudeSession(id: id, name: name, folder: Self.folder(cwd), state: state,
                               since: (state == .working ? date("promptedAt") : nil) ?? date("statusUpdatedAt") ?? wrote)
-        if full, state != .idle, let a = activity(id) { s.action = a.action; s.detail = a.detail; s.request = a.request }
+        // every reading while it is at work and the panel is open; once when it changes, so a notice can say what was
+        // asked; once for a quiet session that has no name of its own
+        if state != was || (full && state != .idle) || (name.isEmpty && requests[id] == nil), let a = activity(id) {
+            if !a.request.isEmpty || requests[id] == nil { requests[id] = a.request }
+            if state != .idle { s.action = a.action; s.detail = a.detail; s.request = a.request }
+        }
         if state == .waiting, let w = o["waitingFor"] as? String { s.detail = w }
-        if s.name.isEmpty { s.name = s.request.isEmpty ? (s.folder.isEmpty ? "Claude" : s.folder) : s.request }
+        if s.name.isEmpty {
+            let asked = s.request.isEmpty ? requests[id] ?? "" : s.request
+            s.name = asked.isEmpty ? (s.folder.isEmpty ? "Claude" : s.folder) : asked
+        }
         return s
+    }
+
+    /// "shell" is a turn that has ended with a background command still running: the answer is there, so it is idle.
+    /// "dialog open" is also what a dialog of his own says (/model, /config): only waiting if Claude was at work before.
+    static func state(_ status: String, waitingFor: String?, was: ClaudeSession.State?) -> ClaudeSession.State {
+        if status == "idle" || status == "shell" { return .idle }
+        guard status.contains("wait") else { return .working }
+        return waitingFor == "dialog open" && was == .idle ? .idle : .waiting
     }
 
     static func folder(_ cwd: String) -> String {
@@ -68,9 +110,14 @@ public final class ClaudeReader {
     private func activity(_ id: String) -> Activity? {
         let fm = FileManager.default
         if transcripts[id] == nil {
+            // a new session writes its transcript a moment after its first message: look again at once a few times,
+            // then less and less often for one that never writes any
+            if let m = missing[id], m.times > 3, Date().timeIntervalSince(m.at) < min(30, Double(1 << min(m.times - 3, 5))) { return nil }
+            missing[id] = (Date(), (missing[id]?.times ?? 0) + 1)
             let projects = root.appendingPathComponent("projects")
             transcripts[id] = (try? fm.contentsOfDirectory(at: projects, includingPropertiesForKeys: nil))?
                 .map { $0.appendingPathComponent(id + ".jsonl") }.first { fm.fileExists(atPath: $0.path) }
+            if transcripts[id] != nil { missing[id] = nil }
         }
         guard let url = transcripts[id], let m = (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date else {
             transcripts[id] = nil
@@ -81,37 +128,53 @@ public final class ClaudeReader {
         guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? h.close() }
         let size = (try? h.seekToEnd()) ?? 0
-        try? h.seek(toOffset: size > 1 << 20 ? size - 1 << 20 : 0)
-        let a = Self.parse((try? h.readToEnd()) ?? Data())
+        // the turn so far is mostly in the last lines; the whole megabyte only when it is not
+        var a = Activity()
+        for span in [UInt64(1) << 17, 1 << 20] {
+            try? h.seek(toOffset: size > span ? size - span : 0)
+            let (found, whole) = Self.walk((try? h.readToEnd()) ?? Data())
+            a = found
+            if whole || size <= span { break }
+        }
         cache[id] = (m, a)
         return a
     }
 
     /// The last tool call with no result yet, or what Claude is doing between calls.
-    static func parse(_ tail: Data) -> Activity {
+    static func parse(_ tail: Data) -> Activity { walk(tail).0 }
+
+    /// `whole`: the walk back reached the message that began this turn.
+    static func walk(_ tail: Data) -> (Activity, whole: Bool) {
         var a = Activity()
-        var finished = Set<String>()
+        var finished = Set<String>(), seen = Set<String>()
         var pending: [(name: String, input: [String: Any])] = []
-        for line in tail.split(separator: 10).reversed() {
+        var whole = false
+        let lines = tail.split(separator: 10)
+        for line in lines.reversed() {
             guard let o = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any], let type = o["type"] as? String else { continue }
             if type == "last-prompt", a.request.isEmpty { a.request = oneLine(o["lastPrompt"] as? String ?? "") }
-            if type == "call-started", let id = o["toolUseId"] as? String, !finished.contains(id) {
-                pending.append((o["name"] as? String ?? "", o["input"] as? [String: Any] ?? [:]))
+            func started(_ id: String?, _ name: Any?, _ input: Any?) {
+                guard let id, !finished.contains(id), seen.insert(id).inserted else { return }
+                pending.append((name as? String ?? "", input as? [String: Any] ?? [:]))
             }
+            if type == "call-started" { started(o["toolUseId"] as? String, o["name"], o["input"]) }
+            let content = (o["message"] as? [String: Any])?["content"] as? [[String: Any]] ?? []
+            // older Claude Code writes no call-started line: the call is in the assistant's own message
+            if type == "assistant" { for c in content.reversed() where c["type"] as? String == "tool_use" { started(c["id"] as? String, c["name"], c["input"]) } }
             guard type == "user" else { continue }
-            let content = (o["message"] as? [String: Any])?["content"]
-            let results = (content as? [[String: Any]] ?? []).filter { $0["type"] as? String == "tool_result" }
+            let results = content.filter { $0["type"] as? String == "tool_result" }
             for r in results { if let id = r["tool_use_id"] as? String { finished.insert(id) } }
             // the user's own message: anything before it belongs to an earlier turn
-            if results.isEmpty, o["isMeta"] as? Bool != true, o["isSidechain"] as? Bool != true { break }
+            if results.isEmpty, o["isMeta"] as? Bool != true, o["isSidechain"] as? Bool != true { whole = true; break }
         }
-        if a.request.isEmpty, let line = tail.split(separator: 10).last(where: { $0.range(of: Data("\"last-prompt\"".utf8)) != nil }),
+        if a.request.isEmpty, let line = lines.last(where: { $0.range(of: Data("\"last-prompt\"".utf8)) != nil }),
            let o = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] { a.request = oneLine(o["lastPrompt"] as? String ?? "") }
+        a.pending = pending.count
         if let p = pending.first {
             (a.action, a.detail) = describe(p.name, p.input)
             if pending.count > 1 { a.action.en += " (+\(pending.count - 1))"; a.action.ar += " (+\(pending.count - 1))" }
         } else { a.action = Phrase("Thinking and writing", "بيفكّر ويكتب") }
-        return a
+        return (a, whole)
     }
 
     static func describe(_ name: String, _ input: [String: Any]) -> (Phrase, String) {

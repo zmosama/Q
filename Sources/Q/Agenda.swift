@@ -75,6 +75,8 @@ struct CalendarCard: View {
     var model: Model
     var body: some View {
         let a = model.agenda
+        // "in 25 min" counts down by itself: the list of events does not change for hours
+        TimelineView(.periodic(from: .now, by: 30)) { _ in
         Card(tint: Tint.calendar, active: a.events.first.map { $0.start.timeIntervalSinceNow < 600 } ?? false) {
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
@@ -90,6 +92,7 @@ struct CalendarCard: View {
                     } else if !e.place.isEmpty { Text(verbatim: e.place).font(.system(size: 11)).foregroundStyle(Ink.secondary).lineLimit(1) }
                 } else { Text(tr("Nothing in the next 7 days", "مفيش مواعيد الأسبوع ده")).font(.system(size: 12)).foregroundStyle(Ink.muted) }
             }
+        }
         }
     }
 }

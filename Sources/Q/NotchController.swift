@@ -24,6 +24,7 @@ final class NotchController {
     var pinned = false
     private var shrink: DispatchWorkItem?
     private var outside: Any?
+    private var scroll: (sum: CGFloat, at: TimeInterval, done: Bool) = (0, 0, false)
 
     init(model: Model) {
         self.model = model
@@ -40,6 +41,16 @@ final class NotchController {
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.place() }
         }
+        NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] e in
+            MainActor.assumeIsolated {
+                guard let self, e.window === self.panel, e.momentumPhase == [] else { return }
+                // a mouse wheel turned slowly reports a tenth of a line for each notch: one notch is one whole step
+                let dy = e.hasPreciseScrollingDeltas ? e.scrollingDeltaY : e.scrollingDeltaY > 0 ? 24 : e.scrollingDeltaY < 0 ? -24 : 0
+                // the way the fingers or the wheel went, whichever way he has scrolling set in System Settings
+                self.scrolled(e.isDirectionInvertedFromDevice ? dy : -dy, began: e.phase == .began, at: e.timestamp)
+            }
+            return e
+        }
         watchLive()
         place()
         panel.orderFrontRegardless()
@@ -52,23 +63,24 @@ final class NotchController {
         guard let s = screen else { return }
         let f = s.frame
         var center = f.midX
+        var notch = CGSize(width: 190, height: max(24, f.maxY - s.visibleFrame.maxY))
         if let l = s.auxiliaryTopLeftArea, let r = s.auxiliaryTopRightArea, s.safeAreaInsets.top > 0 {
-            model.notch = CGSize(width: r.minX - l.maxX, height: s.safeAreaInsets.top)
+            notch = CGSize(width: r.minX - l.maxX, height: s.safeAreaInsets.top)
             center = (l.maxX + r.minX) / 2
-        } else {
-            model.notch = CGSize(width: 190, height: max(24, f.maxY - s.visibleFrame.maxY))
         }
+        if model.notch != notch { model.notch = notch }
         // The window is only as big as what it shows, so the menu bar beside the notch stays clickable.
         var size = CGSize(width: Self.openSize.width, height: min(Self.openSize.height, f.height - 40))
         if !model.expanded {
-            size = CGSize(width: model.notch.width + (model.live == nil ? 12 : Self.ear * 2 + 12), height: model.notch.height + 6)
+            size = CGSize(width: model.notch.width + model.earWidth * 2 + 12, height: model.notch.height + 6)
             if model.notice != nil { size.width = max(size.width, Self.noticeSize.width + 24); size.height += Self.noticeSize.height }
         }
-        panel.setFrame(NSRect(x: (center - size.width / 2).rounded(), y: f.maxY - size.height, width: size.width, height: size.height), display: true)
+        let frame = NSRect(x: (center - size.width / 2).rounded(), y: f.maxY - size.height, width: size.width, height: size.height)
+        if panel.frame != frame { panel.setFrame(frame, display: true) }
     }
 
     private func watchLive() {
-        withObservationTracking { _ = model.live == nil; _ = model.notice } onChange: { [weak self] in
+        withObservationTracking { _ = model.earWidth; _ = model.notice } onChange: { [weak self] in
             DispatchQueue.main.async { MainActor.assumeIsolated {
                 guard let self else { return }
                 if !self.model.expanded && self.shrink == nil {
@@ -78,6 +90,17 @@ final class NotchController {
                 self.watchLive()
             } }
         }
+    }
+
+    /// The panel hangs from the notch, so it is pulled: fingers moving down the trackpad draw all of it out, fingers
+    /// moving up push it back to the short one. `down` is how far they went, positive downwards. One change for each gesture.
+    func scrolled(_ down: CGFloat, began: Bool, at time: TimeInterval) {
+        guard model.expanded, Prefs.shared.smallFirst, model.focus == nil, !model.settings, !model.changelog else { return }
+        if began || time - scroll.at > 0.35 { scroll = (0, time, false) }
+        scroll.sum += down; scroll.at = time
+        guard !scroll.done, abs(scroll.sum) >= 24 else { return }
+        scroll.done = true
+        model.compact = scroll.sum < 0
     }
 
     func toggle() { model.expanded ? close() : open() }

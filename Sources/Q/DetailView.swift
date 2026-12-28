@@ -17,6 +17,9 @@ struct DetailCard: View {
                     }
                     .font(.system(size: 15, weight: .semibold)).foregroundStyle(section.tint)
                     Spacer()
+                    if Section.pinnable.contains(section) {
+                        Chip(title: tr("Beside the notch", "جنب النوتش"), icon: "pin", tint: section.tint, on: Prefs.shared.pinned.contains(section)) { Prefs.shared.pin(section) }
+                    }
                     if section == .claude { Chip(title: tr("Open Claude", "افتح كلود"), icon: "arrow.up.forward.app", tint: Tint.claude, on: false) { openApp("com.anthropic.claudefordesktop") } }
                     Image(systemName: "arrow.down.right.and.arrow.up.left").font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.secondary)
                         .accessibilityLabel(tr("Back", "رجوع"))
@@ -245,13 +248,13 @@ struct ClaudeDetail: View {
             VStack(alignment: .leading, spacing: 7) {
                 ListTitle(tr("Idle", "واقفة"))
                 ForEach(idle.prefix(active.count > 2 ? 6 : 12)) { ClaudeIdleRow(session: $0) }
-                if idle.count > (active.count > 2 ? 6 : 12) { Text("+\(idle.count - (active.count > 2 ? 6 : 12))").font(.system(size: 11)).foregroundStyle(Ink.muted) }
+                if idle.count > (active.count > 2 ? 6 : 12) { Text(verbatim: "+\(idle.count - (active.count > 2 ? 6 : 12))").font(.system(size: 11)).foregroundStyle(Ink.muted) }
             }
         }
     }
 }
 
-func degrees(_ t: Double?) -> String { t.map { "\(Int($0.rounded()))°" } ?? "—" }
+func degrees(_ t: Double?) -> String { t.map { "\u{2066}\(Int($0.rounded()))°\u{2069}" } ?? "—" }
 func memory(_ b: UInt64) -> String {
     let g = Double(b) / 1_073_741_824
     return "\u{2066}" + (g >= 10 ? String(format: "%.0f GB", g) : g >= 1 ? String(format: "%.1f GB", g) : String(format: "%.0f MB", g * 1024)) + "\u{2069}"

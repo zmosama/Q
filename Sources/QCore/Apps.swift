@@ -64,6 +64,8 @@ public final class AppUsageReader {
         p.waitUntilExit()
 
         let now = Date(), gpu = gpuSeconds()
+        // a reading from an earlier opening would average over all the time the panel was shut
+        if let l = last, now.timeIntervalSince(l.at) > 12 { last = nil }
         let dt = last.map { max(0.2, now.timeIntervalSince($0.at)) } ?? 0
         var cpu: [pid_t: Double] = [:], disk: [pid_t: UInt64] = [:]
         var out: [AppUsage] = []
@@ -72,14 +74,14 @@ public final class AppUsageReader {
             guard f.count == 4, let pid = pid_t(f[0]), let rss = UInt64(f[2]) else { continue }
             let t = Self.seconds(f[1])
             cpu[pid] = t
-            let io = ns_disk_bytes(pid)
+            var real: UInt64 = 0, io: UInt64 = 0
+            ns_usage(pid, &real, &io)
             disk[pid] = io
             var path = String(f[3])
             if path.hasPrefix("/System/"), path.contains(".xpc/") { path = Apps.path(ns_responsible_pid(pid)) }
             let who = Apps.name(path)
             guard !who.name.isEmpty else { continue }
             var a = AppUsage(name: who.name, path: who.path)
-            let real = ns_footprint(pid)
             a.memory = real > 0 ? real : rss * 1024
             if let l = last {
                 if let c = l.cpu[pid], t >= c { a.cpu = (t - c) / dt }
@@ -141,7 +143,9 @@ public final class NetAppsReader: @unchecked Sendable {
             guard master >= 0 else { return }
             child = (pid, master)
             let started = pid
-            Thread.detachNewThread { [weak self] in Self.pump(master, started) { self?.publish($0, from: started) } }
+            Thread.detachNewThread { [weak self] in
+                Self.pump(master, started, { self?.publish($0, from: started) }, ended: { self?.ended(started) })
+            }
         }
     }
 
@@ -156,7 +160,16 @@ public final class NetAppsReader: @unchecked Sendable {
         lock.withLock { if child?.pid == pid { apps = a; ready = true } }
     }
 
-    private static func pump(_ fd: Int32, _ pid: pid_t, _ publish: ([AppUsage]) -> Void) {
+    /// It ended by itself: forget it before it is reaped, so `stop` never signals a pid that may be someone else's by
+    /// then, and the next reading starts another.
+    private func ended(_ pid: pid_t) {
+        lock.withLock { if child?.pid == pid { child = nil; ready = false; apps = [] } }
+    }
+
+    /// False when nettop is not running: it was never started, was stopped, or died.
+    public var running: Bool { lock.withLock { child != nil } }
+
+    private static func pump(_ fd: Int32, _ pid: pid_t, _ publish: ([AppUsage]) -> Void, ended: () -> Void) {
         var parser = NettopParser()
         var names: [pid_t: (name: String, path: String)] = [:]
         var buf = [UInt8](repeating: 0, count: 65536)
@@ -172,6 +185,7 @@ public final class NetAppsReader: @unchecked Sendable {
                 }))
             }
         }
+        ended()
         close(fd)
         var status: Int32 = 0
         waitpid(pid, &status, 0)

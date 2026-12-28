@@ -193,7 +193,9 @@ struct JaveStatusView: View {
                 }
             }
             ForEach(model.javeHelpers) { h in
-                Text("\(h.name)\(h.count > 1 ? " ×\(h.count)" : "") · \(clock(Date().timeIntervalSince(h.started)))")
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    Text(verbatim: "\(h.name)\(h.count > 1 ? " ×\(h.count)" : "") · \(clock(Date().timeIntervalSince(h.started)))")
+                }
                     .font(.system(size: 11)).monospacedDigit().foregroundStyle(Ink.secondary)
             }
             if !j.alerts.isEmpty {
@@ -239,6 +241,13 @@ struct ProgramsCard: View {
 }
 
 struct ProgramRows: View {
+    @MainActor private static var links: [String: String] = [:]
+    @MainActor static func real(_ path: String) -> String {
+        if let r = links[path] { return r }
+        let r = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        links[path] = r
+        return r
+    }
     var model: Model
     var limit: Int
     var detailed: Bool
@@ -247,13 +256,16 @@ struct ProgramRows: View {
         let running = model.demoRunning ?? Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.path })
         let use = Dictionary(model.usage.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
         // open ones first, in his order
-        let sorted = watched.filter(running.contains) + watched.filter { !running.contains($0) }
+        // Safari's place in Applications is a link to where it really is, which is what a running app reports
+        let real = Dictionary(watched.map { ($0, Self.real($0)) }, uniquingKeysWith: { a, _ in a })
+        let isOpen: (String) -> Bool = { running.contains($0) || running.contains(real[$0] ?? $0) }
+        let sorted = watched.filter(isOpen) + watched.filter { !isOpen($0) }
         VStack(alignment: .leading, spacing: 9) {
             if watched.isEmpty {
                 Text(tr("Choose apps to follow in Settings.", "اختار البرامج اللي تتابعها من الإعدادات.")).font(.system(size: 12)).foregroundStyle(Ink.secondary)
             }
             ForEach(sorted.prefix(limit), id: \.self) { p in
-                let u = use[p], open = running.contains(p), working = (u?.cpu ?? 0) >= 0.5 || (u?.gpu ?? 0) >= 0.2
+                let u = use[p] ?? use[real[p] ?? p], open = isOpen(p), working = (u?.cpu ?? 0) >= 0.5 || (u?.gpu ?? 0) >= 0.2
                 HStack(spacing: 7) {
                     AppIcon(path: p).opacity(open ? 1 : 0.5)
                     Text(verbatim: ProgramsCard.name(p)).font(.system(size: 13, weight: open ? .semibold : .regular)).lineLimit(1)
@@ -319,7 +331,7 @@ struct ClaudeRow: View {
                     .font(.system(size: s.state == .waiting ? 11 : 7)).foregroundStyle(s.state == .waiting ? Ink.warning : Tint.claude)
                 Text(verbatim: s.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                 Spacer(minLength: 6)
-                Text(verbatim: clock(Date().timeIntervalSince(s.since))).font(.system(size: 11)).monospacedDigit().foregroundStyle(Ink.secondary)
+                Elapsed(since: s.since).font(.system(size: 11)).monospacedDigit().foregroundStyle(Ink.secondary)
             }
             Text(s.state == .waiting ? tr("Waiting for you", "مستنيك ترد") + (s.detail.isEmpty ? "" : ": \u{2068}\(s.detail)\u{2069}") : tr(s.action) + (s.detail.isEmpty ? "" : ": \u{2068}\(s.detail)\u{2069}"))
                 .font(.system(size: 12)).lineLimit(lines).truncationMode(.tail)
@@ -337,7 +349,7 @@ struct ClaudeIdleRow: View {
         let s = session
         HStack(spacing: 6) {
             Text(verbatim: s.name).font(.system(size: 12)).lineLimit(1)
-            FolderLabel(session: s)
+            if s.name != s.folder { FolderLabel(session: s) }
             Spacer(minLength: 6)
             Text(ago(s.since)).font(.system(size: 11)).foregroundStyle(Ink.muted).fixedSize()
         }

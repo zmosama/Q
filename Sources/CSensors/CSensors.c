@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <libproc.h>
 #include <net/if.h>
+#include <net/if_dl.h>
 #include <net/route.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,8 +27,8 @@ typedef struct {
 enum { SMC_READ = 5, SMC_INDEX = 8, SMC_INFO = 9, MAX_KEYS = 256 };
 
 static io_connect_t conn;
-static uint32_t cpu_keys[MAX_KEYS], gpu_keys[MAX_KEYS];
-static int cpu_n, gpu_n, has_ram, scanned;
+static uint32_t cpu_keys[MAX_KEYS], gpu_keys[MAX_KEYS], battery_keys[8];
+static int cpu_n, gpu_n, battery_n, has_ram, scanned;
 
 static int smc(smc_t *in, smc_t *out) {
     size_t n = sizeof *out;
@@ -67,6 +68,8 @@ static void scan(void) {
         uint32_t family = ia.key >> 16;
         if (family == ('T' << 8 | 'p') && cpu_n < MAX_KEYS && is_float(ia.key)) cpu_keys[cpu_n++] = ia.key;
         if (family == ('T' << 8 | 'g') && gpu_n < MAX_KEYS && is_float(ia.key)) gpu_keys[gpu_n++] = ia.key;
+        // TB0T, TB1T…: the battery's cells
+        if (family == ('T' << 8 | 'B') && (ia.key & 0xff) == 'T' && battery_n < 8 && is_float(ia.key)) battery_keys[battery_n++] = ia.key;
     }
     has_ram = is_float('TRDX');
 }
@@ -86,13 +89,17 @@ static double mean(const uint32_t *keys, int n, double *max) {
 }
 
 ns_temps_t ns_read_temps(void) {
-    ns_temps_t t = {-1, -1, -1, -1};
+    ns_temps_t t = {-1, -1, -1, -1, -1};
     if (!scanned) scan();
     if (!conn) return t;
     t.cpu = mean(cpu_keys, cpu_n, &t.cpu_max);
     t.gpu = mean(gpu_keys, gpu_n, NULL);
     float ram = has_ram ? read_key('TRDX') : -1;   // the highest of the 16 memory-channel sensors TRD0…TRDf
     if (ram > 10 && ram < 125) t.ram = ram;
+    for (int i = 0; i < battery_n; i++) {
+        float f = read_key(battery_keys[i]);
+        if (f > 1 && f < 90 && f > t.battery) t.battery = f;
+    }
     return t;
 }
 
@@ -142,9 +149,11 @@ int ns_interfaces(ns_if_t *out, int max) {
         if (h->ifm_msglen == 0) break;
         if (h->ifm_type == RTM_IFINFO2) {
             struct if_msghdr2 *m = (struct if_msghdr2 *)p;
-            char name[IF_NAMESIZE];
-            if (if_indextoname(m->ifm_index, name)) {
-                strlcpy(out[n].name, name, sizeof out[n].name);
+            // the name follows the header: asking the system for it would list every interface again
+            struct sockaddr_dl *d = (struct sockaddr_dl *)(m + 1);
+            if ((char *)d + sizeof *d <= p + h->ifm_msglen && d->sdl_family == AF_LINK && d->sdl_nlen > 0 && d->sdl_nlen < IF_NAMESIZE) {
+                memcpy(out[n].name, d->sdl_data, d->sdl_nlen);
+                out[n].name[d->sdl_nlen] = 0;
                 out[n].rx = m->ifm_data.ifi_ibytes;
                 out[n].tx = m->ifm_data.ifi_obytes;
                 out[n].baud = m->ifm_data.ifi_baudrate;
@@ -170,13 +179,25 @@ uint64_t ns_footprint(pid_t pid) {
 }
 
 int ns_spawn_on_terminal(const char *path, char *const argv[], pid_t *pid) {
-    int master = -1;
+    int master = -1, top = getdtablesize();
     pid_t p = forkpty(&master, NULL, NULL, NULL);
     if (p < 0) return -1;
-    if (p == 0) { execv(path, argv); _exit(127); }
+    if (p == 0) {
+        // nothing of the app's goes with it: an inherited pipe would keep another helper waiting for its end
+        for (int fd = 3; fd < top; fd++) close(fd);
+        execv(path, argv);
+        _exit(127);
+    }
     fcntl(master, F_SETFD, FD_CLOEXEC);
     *pid = p;
     return master;
+}
+
+void ns_usage(pid_t pid, uint64_t *footprint, uint64_t *disk) {
+    struct rusage_info_v4 r;
+    int ok = proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&r) == 0;
+    *footprint = ok ? r.ri_phys_footprint : 0;
+    *disk = ok ? r.ri_diskio_bytesread + r.ri_diskio_byteswritten : 0;
 }
 
 uint64_t ns_disk_bytes(pid_t pid) {

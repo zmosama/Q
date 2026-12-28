@@ -37,6 +37,13 @@ public final class DiskReader {
         defer { IOObjectRelease(it) }
         while case let d = IOIteratorNext(it), d != 0 {
             defer { IOObjectRelease(d) }
+            // a mounted disk image is a file on the real disk: what it reads is counted there already
+            var parent: io_registry_entry_t = 0
+            if IORegistryEntryGetParentEntry(d, kIOServicePlane, &parent) == KERN_SUCCESS {
+                let kind = IOObjectCopyClass(parent)?.takeRetainedValue() as String? ?? ""
+                IOObjectRelease(parent)
+                if kind.contains("DiskImage") { continue }
+            }
             guard let s = IORegistryEntryCreateCFProperty(d, "Statistics" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any] else { continue }
             r += (s["Bytes (Read)"] as? NSNumber)?.uint64Value ?? 0; w += (s["Bytes (Write)"] as? NSNumber)?.uint64Value ?? 0
         }
