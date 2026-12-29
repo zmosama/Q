@@ -156,11 +156,11 @@ struct AppIcon: View {
 
 extension View {
     /// A click opens this card up to fill the panel.
-    @MainActor func opens(_ s: Section, _ model: Model, pin: Bool = true) -> some View {
+    @MainActor func opens(_ s: Section, _ model: Model) -> some View {
         contentShape(Rectangle()).onTapGesture { model.focus = s }
             .accessibilityAddTraits(.isButton)
             .accessibilityHint(tr("Shows more", "يعرض تفاصيل أكتر"))
-            .modifier(PinBadge(section: s, shown: pin && Section.pinnable.contains(s)))
+            .modifier(PinBadge(section: s, shown: Section.pinnable.contains(s)))
     }
 }
 
@@ -187,7 +187,7 @@ struct PinBadge: ViewModifier {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .offset(x: 6, y: -6)
+                .offset(x: 6, y: -6)       // turned round with the layout in Arabic, as the corner it hangs on is
                 .transition(.opacity)
                 .accessibilityLabel(tr("Keep beside the notch", "خلّيه ظاهر جنب النوتش"))
                 .accessibilityAddTraits(on ? .isSelected : [])

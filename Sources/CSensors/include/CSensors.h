@@ -6,13 +6,14 @@
 typedef struct { double cpu, cpu_max, gpu, ram, battery; } ns_temps_t;
 ns_temps_t ns_read_temps(void);
 
-typedef struct { char path[1024]; int64_t offset, size; int32_t read_only; } ns_open_file_t;
+typedef struct { char path[1024]; int64_t offset, size; int32_t read_only, fd; } ns_open_file_t;
 /// Regular files a process has open, with each descriptor's read position. Returns the number written.
 int ns_open_files(pid_t pid, ns_open_file_t *out, int max);
 
-typedef struct { char name[16]; uint64_t rx, tx, baud; } ns_if_t;
+typedef struct { char name[16]; uint64_t rx, tx, baud, rx_packets, tx_packets; } ns_if_t;
 /// Bytes in and out of every interface. The fields are 64 bits wide, but macOS rounds them and starts them over
-/// every 4 GB for an app without Apple's own entitlement: the reader allows for that.
+/// every 4 GB for an app without Apple's own entitlement: the reader allows for that, with the packet counts, which
+/// are exact and do not start over.
 int ns_interfaces(ns_if_t *out, int max);
 
 int ns_all_pids(pid_t *out, int max);

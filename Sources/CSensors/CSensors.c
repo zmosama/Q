@@ -120,6 +120,7 @@ int ns_open_files(pid_t pid, ns_open_file_t *out, int max) {
         out[n].offset = v.pfi.fi_offset;
         out[n].size = v.pvip.vip_vi.vi_stat.vst_size;
         out[n].read_only = (v.pfi.fi_openflags & 3) == 1;   // FREAD without FWRITE
+        out[n].fd = fds[i].proc_fd;
         n++;
     }
     free(fds);
@@ -157,6 +158,8 @@ int ns_interfaces(ns_if_t *out, int max) {
                 out[n].rx = m->ifm_data.ifi_ibytes;
                 out[n].tx = m->ifm_data.ifi_obytes;
                 out[n].baud = m->ifm_data.ifi_baudrate;
+                out[n].rx_packets = m->ifm_data.ifi_ipackets;
+                out[n].tx_packets = m->ifm_data.ifi_opackets;
                 n++;
             }
         }

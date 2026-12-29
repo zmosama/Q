@@ -42,6 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let i = args.firstIndex(of: "--selftest"), i + 1 < args.count {
             Task { await selftest(URL(fileURLWithPath: args[i + 1])) }
         }
+        if let what = ProcessInfo.processInfo.environment["Q_HANDS"] { Task { await hands(what) } }
     }
 
     /// On from the first run of an installed copy; the switch in Settings turns it off for good.
@@ -49,6 +50,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !UserDefaults.standard.bool(forKey: "askedLogin") else { return }
         UserDefaults.standard.set(true, forKey: "askedLogin")
         try? SMAppService.mainApp.register()
+    }
+
+    /// What a hand does, done by the app to itself with real events: Q_HANDS=update waits for the offer of a newer
+    /// version and presses Update; Q_HANDS=<folder> scrolls the panel out and back and pins a card from the short one.
+    private func hands(_ what: String) async {
+        setlinebuf(stdout)
+        func rest(_ s: Double) async { try? await Task.sleep(for: .seconds(s)) }
+        if what == "update" {
+            for _ in 0..<90 where model.updater.available == nil { await rest(1) }
+            guard let r = model.updater.available else { print("hands: nothing was offered"); return }
+            print("hands: offered", r.version)
+            controller.clickNotch(); controller.pinned = true
+            await rest(2)
+            controller.click(fromTop: NSPoint(x: 700, y: 75.5))       // the Update button of the short panel
+            print("hands: pressed Update")
+            var last = ""
+            for _ in 0..<600 {
+                let s = "\(model.updater.stage)"
+                if s != last { print("hands: stage", s); last = s }
+                await rest(0.2)
+            }
+            return
+        }
+        Prefs.shared.saves = false
+        let dir = URL(fileURLWithPath: what)
+        await rest(5)
+        controller.clickNotch(); controller.pinned = true
+        await rest(2)
+        print("hands: opened, compact", model.compact)
+        // fingers down the trackpad, then up, under each setting of "natural scrolling"; then a mouse wheel
+        for (name, dy, trackpad, natural, wanted) in [("fingers down, natural off", Int32(-40), true, false, false), ("fingers up, natural off", 40, true, false, true),
+                                                      ("fingers down, natural on", 40, true, true, false), ("fingers up, natural on", -40, true, true, true),
+                                                      ("wheel down, natural off", -1, false, false, false), ("wheel up, natural off", 1, false, false, true),
+                                                      ("wheel down, natural on", 1, false, true, false), ("wheel up, natural on", -1, false, true, true)] {
+            controller.wheel(dy, trackpad: trackpad, natural: natural)
+            await rest(0.8)
+            print("hands:", name, "-> compact", model.compact, model.compact == wanted ? "ok" : "WRONG")
+        }
+        // the pointer on a card of the short panel brings its pin out; a click on the pin sets it
+        Prefs.shared.pinned = []
+        await rest(0.5)
+        guard let screen = NSScreen.screens.first else { return }
+        let was = CGEvent(source: nil)?.location, f = controller.panel.frame
+        CGWarpMouseCursorPosition(CGPoint(x: f.minX + 298, y: screen.frame.height - f.maxY + 76.5))      // the GPU tile
+        // moving the pointer from here sends no event: the move is told to the app as the system would tell it
+        for type in [NSEvent.EventType.mouseMoved, .mouseMoved] {
+            if let e = NSEvent.mouseEvent(with: type, location: NSPoint(x: 298, y: f.height - 76.5), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                          windowNumber: controller.panel.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0) { NSApp.postEvent(e, atStart: false) }
+            await rest(0.3)
+        }
+        await rest(0.8)
+        controller.snapshot(to: dir.appendingPathComponent("hover.png"))
+        controller.click(fromTop: NSPoint(x: 380, y: 52.5))                                                // its pin
+        await rest(0.6)
+        print("hands: pinned", Prefs.shared.pinned.map(\.rawValue), "focus", model.focus?.rawValue ?? "none")
+        controller.snapshot(to: dir.appendingPathComponent("hover-pinned.png"))
+        if let was { CGWarpMouseCursorPosition(was) }
+        NSApp.terminate(nil)
     }
 
     private func selftest(_ dir: URL) async {
@@ -124,7 +183,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.pinned = true; controller.open(); model.compact = false
         try? await Task.sleep(for: .seconds(1.2))
         controller.snapshot(to: dir.appendingPathComponent("open-pinned.png"))
-        Prefs.shared.pinned = pins; Prefs.shared.language = .ar; model.settings = true
+        model.compact = true
+        try? await Task.sleep(for: .seconds(1))
+        controller.snapshot(to: dir.appendingPathComponent("compact-pinned.png"))
+        print("room:", model.room, "fit:", model.fit)
+        model.compact = false
+        try? await Task.sleep(for: .seconds(1))
+        print("full, fit:", model.fit)
+        Prefs.shared.language = .ar
+        try? await Task.sleep(for: .seconds(0.8))
+        controller.snapshot(to: dir.appendingPathComponent("arabic-pinned.png"))
+        Prefs.shared.pinned = pins; model.settings = true
         try? await Task.sleep(for: .seconds(0.8))
         controller.snapshot(to: dir.appendingPathComponent("settings-ar.png"))
         Prefs.shared.language = was; model.settings = false

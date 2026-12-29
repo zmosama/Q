@@ -31,7 +31,10 @@ public final class ClaudeReader {
     private var files: [String: (stamp: Date, size: Int, fields: [String: Any]?)] = [:]
     /// What each session was last said to be doing.
     private var states: [String: ClaudeSession.State] = [:]
-    struct Activity: Equatable { var action = Phrase("", ""), detail = "", request = ""; var pending = 0 }
+    /// Sessions whose "dialog open" was taken for a dialog of his own, with Claude at work behind it.
+    private var behind: Set<String> = []
+    /// `at`: when the transcript was last written. `ended`: its last message is Claude's answer, complete.
+    struct Activity: Equatable { var action = Phrase("", ""), detail = "", request = ""; var pending = 0; var at = Date.distantPast; var ended = false }
 
     public init(root: URL? = nil) {
         self.root = root ?? URL(fileURLWithPath: ProcessInfo.processInfo.environment["Q_CLAUDE_HOME"] ?? NSHomeDirectory() + "/.claude")
@@ -46,6 +49,7 @@ public final class ClaudeReader {
         let all = found.compactMap { session($0, full) }
         states = Dictionary(all.map { ($0.id, $0.state) }, uniquingKeysWith: { a, _ in a })
         if requests.count > states.count { requests = requests.filter { states[$0.key] != nil } }
+        if !behind.isEmpty { behind = behind.filter { states[$0] != nil } }
         if missing.count > states.count { missing = missing.filter { states[$0.key] != nil } }
         return all.sorted {
             let r: (ClaudeSession.State) -> Int = { $0 == .waiting ? 0 : $0 == .working ? 1 : 2 }
@@ -71,8 +75,19 @@ public final class ClaudeReader {
 
         let was = states[id]
         var state = Self.state(o["status"] as? String ?? "idle", waitingFor: o["waitingFor"] as? String, was: was)
-        // a dialog found open at the first look, with no telling what came before: Claude's only if a call of its is unanswered
-        if was == nil, state == .waiting, o["waitingFor"] as? String == "dialog open", (activity(id)?.pending ?? 0) == 0 { state = .idle }
+        // Claude's own questions say "permission prompt" or "input needed". "dialog open" is nearly always a dialog he
+        // opened himself (/model, /config), and Claude goes on working behind it: a call of its is running, or the
+        // transcript was written a moment ago. When its answer is complete the turn is over, dialog or no dialog. The
+        // few times Claude Code itself stops to ask in these words (a paused session), nothing moves, and newer
+        // versions also say what they need; one that stops while a call of its is unanswered cannot be told from one
+        // at work, and is shown as at work.
+        if state == .waiting, o["waitingFor"] as? String == "dialog open", !(o["needs"] is String), was != .waiting || behind.contains(id) {
+            let a = activity(id), running = (a?.pending ?? 0) > 0
+            // on first sight a transcript written a moment ago says nothing: the turn may have just ended
+            let fresh = was != nil && (a.map { Date().timeIntervalSince($0.at) < Self.quiet } ?? false)
+            state = a?.ended == true && !running ? .idle : running || fresh ? .working : was == nil ? .idle : .waiting
+            behind.insert(id)
+        } else { behind.remove(id) }
         let cwd = o["cwd"] as? String ?? ""
         if cwd == ClaudeUsage.folder.path { return nil }        // Q's own question about the limits
         // a name Claude Code made up from the folder ("vq-a3") says less than what was asked
@@ -92,6 +107,10 @@ public final class ClaudeReader {
         }
         return s
     }
+
+    /// How long a transcript may go unwritten before a session behind a dialog is taken to have stopped. A message is
+    /// written whole, so a long answer or a big file is silent for as long as it takes to write.
+    static let quiet = 120.0
 
     /// "shell" is a turn that has ended with a background command still running: the answer is there, so it is idle.
     /// "dialog open" is also what a dialog of his own says (/model, /config): only waiting if Claude was at work before.
@@ -136,6 +155,7 @@ public final class ClaudeReader {
             a = found
             if whole || size <= span { break }
         }
+        a.at = m
         cache[id] = (m, a)
         return a
     }
@@ -148,10 +168,17 @@ public final class ClaudeReader {
         var a = Activity()
         var finished = Set<String>(), seen = Set<String>()
         var pending: [(name: String, input: [String: Any])] = []
-        var whole = false
+        var whole = false, newest = true
         let lines = tail.split(separator: 10)
         for line in lines.reversed() {
             guard let o = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any], let type = o["type"] as? String else { continue }
+            // the last thing said in the session itself: Claude's answer, stopped for good, is the end of the turn
+            // (a line Claude Code adds by itself after the answer means the turn goes on)
+            if newest, type == "assistant" || type == "user", o["isSidechain"] as? Bool != true {
+                newest = false
+                let stop = (o["message"] as? [String: Any])?["stop_reason"] as? String
+                a.ended = type == "assistant" && stop != nil && stop != "tool_use" && stop != "pause_turn"
+            }
             if type == "last-prompt", a.request.isEmpty { a.request = oneLine(o["lastPrompt"] as? String ?? "") }
             func started(_ id: String?, _ name: Any?, _ input: Any?) {
                 guard let id, !finished.contains(id), seen.insert(id).inserted else { return }

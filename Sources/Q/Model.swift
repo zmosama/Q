@@ -33,7 +33,7 @@ final class Model {
         didSet {
             guard expanded != oldValue else { return }
             // only on the way in: the panel is still drawn while it fades out, and would change under his eyes
-            if expanded { settings = false; focus = nil; changelog = false; compact = Prefs.shared.smallFirst }
+            if expanded { settings = false; focus = nil; changelog = false; compact = Prefs.shared.smallFirst; fit = compact ? 1 : fullFit }
             guard demoRunning == nil else { return }
             netApps = nil; usage = []
             whileOpen.forEach { $0.cancel() }; whileOpen = []
@@ -73,7 +73,7 @@ final class Model {
     /// after each change, because a button changes two of these one after the other.
     private func sawFull() { if expanded, focus == nil, !compact, !changelog, !settings { held = [] } }
     /// The short panel: the vital figures and whatever is going on now.
-    var compact = false { didSet { if !compact { Task { sawFull() } } } }
+    var compact = false { didSet { if compact != oldValue { fit = compact ? 1 : fullFit }; if !compact { Task { sawFull() } } } }
     /// The list of what changed in each version is showing.
     var changelog = false { didSet { if changelog { compact = false } else { Task { sawFull() } } } }
     /// Goes round twice a minute: a figure that counts down to an event has nothing else to tell it that time passed.
@@ -85,6 +85,19 @@ final class Model {
     var usage: [AppUsage] = []
     var hovering = false
     var notch = CGSize(width: 200, height: 32)
+    /// How tall the open panel may be on this screen, and how far it is drawn down to stay inside that: 1 nearly
+    /// always, less on a small screen with every card on. Nothing scrolls and nothing is cut off.
+    var room: CGFloat = 960
+    private(set) var fit: CGFloat = 1
+    /// What the whole panel last needed: it starts from there the next time, and the short one from full size.
+    @ObservationIgnored private var fullFit: CGFloat = 1
+    /// `height` is the panel's own, as laid out now. Its top row is as tall as the notch whatever the scale.
+    func fit(height: CGFloat) {
+        let rest = height - notch.height / fit
+        let k = rest > 0 ? min(1, max(0.5, (room - notch.height) / rest)) : 1
+        if abs(k - fit) > 0.004 { fit = k }
+        if !compact, focus == nil, !settings, !changelog { fullFit = fit }
+    }
     var settings = false { didSet { if settings { compact = false } else { Task { sawFull() } } } }
 
     struct Helper: Identifiable, Equatable { var id: String { name }; var name: String; var count: Int; var started: Date }

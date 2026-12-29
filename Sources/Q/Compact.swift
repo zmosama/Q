@@ -23,7 +23,7 @@ struct Compact: View {
                             default: NetVital(net: model.network)
                             }
                         }
-                        .opens(v, model, pin: false)
+                        .opens(v, model)
                     }
                 }
                 .frame(height: 58)
@@ -152,6 +152,6 @@ struct Line: View {
             .frame(height: 18)
         }
         .frame(maxWidth: .infinity)
-        .opens(section, model, pin: false)
+        .opens(section, model)
     }
 }

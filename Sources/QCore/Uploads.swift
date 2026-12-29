@@ -25,8 +25,10 @@ public struct OpenFile: Equatable, Sendable {
     public var path: String, app: String, offset: Int64, size: Int64
     /// Apps whose only job is sending files (a browser also reads files it is not uploading).
     public var dedicated: Bool
-    public init(path: String, app: String, offset: Int64, size: Int64, dedicated: Bool = false) {
-        self.path = path; self.app = app; self.offset = offset; self.size = size; self.dedicated = dedicated
+    /// Which descriptor this is (process and number), to know it again in the next scan.
+    public var handle: UInt64
+    public init(path: String, app: String, offset: Int64, size: Int64, dedicated: Bool = false, handle: UInt64 = 0) {
+        self.path = path; self.app = app; self.offset = offset; self.size = size; self.dedicated = dedicated; self.handle = handle
     }
 }
 
@@ -48,6 +50,17 @@ public final class UploadTracker {
         /// Read before the base was taken (the first chunk is read before the first scan sees the file), so perhaps
         /// not sent yet: `net` has to cover it too before the upload is over.
         var owed: Int64 = 0
+        /// The Mac's sent bytes that are put down to this file while its position is hidden: all of them when it is
+        /// the only one, its share when several are. It places the bar; whether the file is an upload at all, and
+        /// whether it got to the end, are judged by everything the Mac sent, as a share may fall short of the truth.
+        var credit: Int64 = 0
+        var hid = false                  // its position was hidden when it was last seen
+        var counted: Int64 = 0           // of what it read, how much has been taken off the others' share
+        /// Descriptors left at the end of the file by an upload that is over: not part of the next one of the same file.
+        var parked: Set<UInt64> = []
+        /// Other descriptors on the file that were short of its end when the upload was over (one of several readers,
+        /// each on its own part), and where each stood: not a new upload unless one moves back.
+        var stale: [UInt64: Int64] = [:]
         var endedAt: Date?
 
         mutating func end(_ phase: Upload.Phase, _ now: Date) {
@@ -56,24 +69,76 @@ public final class UploadTracker {
         }
     }
     private var tracks: [String: Track] = [:]
+    private var lastNet: UInt64?
+    private var ahead: Int64 = 0         // read by the uploads that show their position, and not yet seen leaving the Mac
     static let gone = 6.0                // chunked uploads reopen the file between chunks
     static let keep = 45.0               // a finished upload stays on screen this long
     public init() {}
 
     public func update(_ files: [OpenFile], netSent: UInt64, now: Date = Date()) -> [Upload] {
-        // several descriptors on one file (parallel chunks): the furthest one
-        var seen: [String: OpenFile] = [:]
+        // several descriptors on one file (parallel chunks): the furthest one. Some apps leave a descriptor at the
+        // end of a file long after its upload is over; those are set aside, or sending the same file again would
+        // look finished from its first moment.
+        // A descriptor is known again by its process and number. A number is given out again once it is closed, so
+        // one that is closed and opened anew between two looks, and found at the end, is taken for the old one.
+        var open: [String: (below: OpenFile?, atEnd: OpenFile?, left: OpenFile?, ended: Set<UInt64>, under: [UInt64: Int64], old: [UInt64: Int64])] = [:]
         for f in files {
             let k = f.app + "|" + f.path
-            if let o = seen[k], o.offset >= f.offset { continue }
-            seen[k] = f
+            var o = open[k] ?? (nil, nil, nil, [], [:], [:])
+            if f.offset >= f.size {
+                o.ended.insert(f.handle)
+                if tracks[k]?.parked.contains(f.handle) == true { o.left = f } else { o.atEnd = f }
+            } else {
+                o.under[f.handle] = f.offset
+                if let was = tracks[k]?.stale[f.handle], f.offset >= was { o.old[f.handle] = f.offset; if o.left == nil { o.left = f } }
+                else if o.below.map({ $0.offset < f.offset }) ?? true { o.below = f }
+            }
+            open[k] = o
         }
+        var seen: [String: OpenFile] = [:]
+        for k in tracks.keys {
+            // one that was closed, or is being read again, is no longer left over
+            tracks[k]?.parked.formIntersection(open[k]?.ended ?? [])
+            tracks[k]?.stale = open[k]?.old ?? [:]
+        }
+        for (k, o) in open {
+            if let f = o.atEnd ?? o.below { seen[k] = f }
+            // nothing but what the last upload left there: remembered, not followed
+            else if tracks[k]?.up.phase == .done { seen[k] = o.left }
+        }
+        // what the Mac has sent since the last look, less what the uploads that show their position account for,
+        // shared among those that hide theirs. A reader runs ahead of the network, so what it read beyond what was
+        // sent is carried over to the next looks.
+        let fresh = Int64(netSent - min(netSent, lastNet ?? netSent))
+        lastNet = netSent
+        func full(_ t: Track, _ size: Int64) -> Bool { t.baseOffset + t.credit >= size * 99 / 100 }      // the bar is at its end
+        var hiding = 0, real = false
+        for (k, t) in tracks where t.endedAt == nil {
+            // seen or not: one that closes its file between two chunks is still sending
+            // (one that was seen a single time is a file passing through a copy, not an upload between chunks)
+            let hides = seen[k].map { $0.dedicated && $0.offset == t.baseOffset && $0.offset < $0.size } ?? (t.hid && t.lastSeen > t.firstSeen)
+            if hides { if !full(t, t.up.size) { hiding += 1 } } else if t.shown { real = true }
+        }
+        if !real { ahead = 0 }
+        let used = min(ahead, fresh)
+        ahead -= used
+        let share = (fresh - used) / Int64(max(1, hiding))
         for (k, f) in seen {
             guard var t = tracks[k], t.endedAt == nil else {
-                if let old = tracks[k], old.up.phase == .done, f.offset >= old.up.sent { continue }   // still open after the end
-                tracks[k] = Track(up: Upload(path: f.path, app: f.app, size: f.size, sent: f.offset),
-                                  baseOffset: f.offset, baseSent: netSent, firstSeen: now, lastSeen: now,
-                                  lastOffset: f.offset, lastAt: now, movedAt: now, netAt: netSent, busyAt: now, owed: f.offset)
+                // still open after the end
+                if let old = tracks[k], old.up.phase == .done, f.offset >= old.up.sent || (open[k]?.atEnd == nil && open[k]?.below == nil) {
+                    tracks[k]?.parked = open[k]?.ended ?? []
+                    continue
+                }
+                var t = Track(up: Upload(path: f.path, app: f.app, size: f.size, sent: f.offset),
+                              baseOffset: f.offset, baseSent: netSent, firstSeen: now, lastSeen: now,
+                              lastOffset: f.offset, lastAt: now, movedAt: now, netAt: netSent, busyAt: now, owed: f.offset,
+                              hid: f.dedicated && f.offset < f.size, parked: f.offset < f.size ? open[k]?.ended ?? [] : [])
+                // already at its end when first seen (Q opened after the upload, or the file was only read through):
+                // nothing to follow, and what is open there is left over if the file is sent again
+                if f.offset >= f.size { t.end(.done, now); t.parked = open[k]?.ended ?? [] }
+                t.stale = tracks[k]?.stale ?? [:]
+                tracks[k] = t
                 continue
             }
             let gap = now.timeIntervalSince(t.lastSeen)
@@ -83,16 +148,19 @@ public final class UploadTracker {
             // a read position that never moves while plenty leaves the Mac: this app hides it
             // (a copy to another disk looks the same from here, so a trickle of other traffic is not enough to begin).
             // Once begun it stays an estimate through a stall: the average falling is not the upload starting over.
-            let sinceStart = Int64(netSent - t.baseSent), age = now.timeIntervalSince(t.firstSeen)
+            let age = now.timeIntervalSince(t.firstSeen)
             let hides = f.dedicated && offset == t.baseOffset && offset < f.size
+            if hides, !full(t, f.size) { t.credit += share }
+            t.hid = hides
+            let sinceStart = Int64(netSent - t.baseSent)
             t.up.estimated = hides && (t.wasEstimated || age > 5 && sinceStart > 1_000_000 && Double(sinceStart) / age >= 100_000)
             t.wasEstimated = t.up.estimated
             if t.up.estimated {
-                offset = max(t.up.sent, min(t.baseOffset + sinceStart, f.size * 99 / 100))
+                offset = max(t.up.sent, min(t.baseOffset + t.credit, f.size * 99 / 100))
             } else if offset < t.up.sent {
                 t.lower += 1
                 if t.lower >= 4 {        // really started over (a retry, or a checksum pass came first)
-                    t.lower = 0; t.up.sent = offset; t.baseOffset = offset; t.baseSent = netSent
+                    t.lower = 0; t.up.sent = offset; t.baseOffset = offset; t.baseSent = netSent; t.credit = 0; t.counted = 0
                     t.lastOffset = offset; t.lastAt = now; t.shown = false; t.up.speed = 0; t.owed = offset
                 } else { offset = t.up.sent }
             } else { t.lower = 0 }
@@ -115,15 +183,25 @@ public final class UploadTracker {
             // two thirds of what was read has left the Mac; the first few MB sit in socket buffers
             if moved > 0, net * 3 >= (moved - 8_000_000) * 2, net > 200_000 { t.shown = true }
             else if net * 3 < (moved - 8_000_000) { t.shown = false }
+            // what an upload that shows its position has read is its own, and is taken off what the next looks share out
+            // What it had read before it was first seen has mostly left long ago: of that, no more than the Mac has
+            // sent since, which until now was put down to the others.
+            if t.shown, !hides, moved + t.owed > t.counted {
+                ahead += t.counted == 0 ? moved + max(0, min(t.owed, net) - t.credit) : moved + t.owed - t.counted
+                t.counted = moved + t.owed
+            }
             // read to the end and quiet since: some apps keep the file open long after. Reading can run ahead of the
             // network, so the bytes must have left too, or the Mac must have stopped sending. After a minute, nearly all.
             let still = now.timeIntervalSince(t.movedAt), quiet = now.timeIntervalSince(t.busyAt) > Self.gone
             let left = moved + t.owed - net
-            if t.shown, t.up.sent >= t.up.size, still > Self.gone, left <= 0 || quiet || (still > 60 && left <= 8_000_000) { t.end(.done, now) }
+            if t.shown, t.up.sent >= t.up.size, still > Self.gone, left <= 0 || quiet || (still > 60 && left <= 8_000_000) {
+                t.end(.done, now); t.parked = open[k]?.ended ?? []
+                t.stale = (open[k]?.under ?? [:]).filter { $0.key != f.handle }
+            }
             // read part of the way, left open for minutes, and the Mac has stopped sending (a chunk read long ago can
             // still be on its way out): whatever the Mac sends later is not this file
             else if t.shown, !t.up.estimated, t.up.sent < t.up.size, still > 120, quiet {
-                t.shown = false; t.owed = max(0, left); t.baseOffset = t.up.sent; t.baseSent = netSent
+                t.shown = false; t.owed = max(0, left); t.baseOffset = t.up.sent; t.baseSent = netSent; t.credit = 0; t.counted = t.owed
             }
             tracks[k] = t
         }
@@ -131,9 +209,14 @@ public final class UploadTracker {
             if let e = t.endedAt {
                 if now.timeIntervalSince(e) > Self.keep { tracks[k] = nil }
             } else if now.timeIntervalSince(t.lastSeen) > Self.gone {
-                // an estimate is not sure enough to say that an upload broke off
-                if !t.shown || (t.up.estimated && t.up.progress < 0.985) { tracks[k] = nil; continue }
-                t.end(t.up.progress >= 0.985 ? .done : .stopped, now)
+                // an estimate is not sure enough to say that an upload broke off; and its share may be less than it
+                // really sent, so whether it got to the end goes by all that the Mac sent while it was open
+                let reached = t.up.estimated ? Double(t.baseOffset + Int64(t.netAt - t.baseSent)) / Double(max(1, t.up.size)) : t.up.progress
+                if !t.shown || (t.up.estimated && reached < 0.985) { tracks[k] = nil; continue }
+                t.end(reached >= 0.985 ? .done : .stopped, now)
+                tracks[k] = t
+            } else if t.hid, !full(t, t.up.size) {     // closed between two chunks: its share is still its own
+                t.credit += share
                 tracks[k] = t
             }
         }
@@ -210,7 +293,8 @@ public final class ProcessScanner {
             guard f.read_only != 0, f.size >= 2_000_000 else { return nil }
             let path = withUnsafeBytes(of: f.path) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
             guard Self.isHisFile(path, home: home) else { return nil }
-            return OpenFile(path: path, app: app.name.isEmpty ? Apps.identify(pid).name : app.name, offset: f.offset, size: f.size, dedicated: app.dedicated)
+            return OpenFile(path: path, app: app.name.isEmpty ? Apps.identify(pid).name : app.name, offset: f.offset, size: f.size, dedicated: app.dedicated,
+                            handle: UInt64(UInt32(bitPattern: pid)) << 32 | UInt64(UInt32(bitPattern: f.fd)))
         }
     }
 

@@ -31,7 +31,7 @@ A status screen that lives in the MacBook's notch. Click the notch and a thin st
 
 When something is running, the closed notch shows it at its sides: an upload's percentage, or the speed when something is downloading or uploading. And it tells you for a few seconds when an upload ends, Claude finishes or needs you, or an event is about to start.
 
-To keep a figure beside the notch all the time, open the whole panel, point at its card and click the pin. Up to four fit.
+To keep a figure beside the notch all the time, point at its card and click the pin. Up to four fit.
 
 <img src="docs/pinned.png" width="472" alt="The closed notch with network speed, CPU, memory and an upload's progress pinned beside it">
 
@@ -50,7 +50,7 @@ Q starts with your Mac. Turn that off with the gear.
 
 Q asks GitHub whether a newer version is out when it starts, and once a day after that. When there is one it tells you, and downloads and installs it only when you click **Update**. It installs nothing that is not signed with the same key as the copy you have. You can turn the check off in Settings, where **What's new** shows the latest changes; the whole list is in [CHANGELOG.md](CHANGELOG.md).
 
-Coming from 1.2 or older, install 1.3 yourself this once, the same way as above. macOS asks for location and calendars again that one time, because 1.3 is the first version signed with a lasting key.
+Coming from 1.2 or older, install the latest version yourself this once, the same way as above. macOS asks for location and calendars again that one time, because 1.3 is the first version signed with a lasting key.
 
 <img src="docs/update.png" width="780" alt="Q says a new version is out, with the buttons Not now and Update">
 

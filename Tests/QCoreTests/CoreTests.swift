@@ -4,8 +4,8 @@ import XCTest
 
 final class CoreTests: XCTestCase {
     let mb: Int64 = 1_000_000
-    func file(_ off: Int64, dedicated: Bool = false) -> OpenFile {
-        OpenFile(path: "/Users/x/v.mp4", app: "Chrome", offset: off * mb, size: 100 * mb, dedicated: dedicated)
+    func file(_ off: Int64, dedicated: Bool = false, handle: UInt64 = 0) -> OpenFile {
+        OpenFile(path: "/Users/x/v.mp4", app: "Chrome", offset: off * mb, size: 100 * mb, dedicated: dedicated, handle: handle)
     }
 
     func testUploadFollowsReadPositionAndFinishes() {
@@ -133,9 +133,10 @@ final class CoreTests: XCTestCase {
     }
 
     func testPluggingAnAdapterInOrOutKeepsTheSpeedRight() {
-        let m = NetworkReader.moved(from: ["en0": (100, 50), "en7": (9_000, 9_000)], to: ["en0": (130, 60), "en8": (5_000, 5_000)])
+        typealias C = NetworkReader.Counters
+        let m = NetworkReader.moved(from: ["en0": C(rx: 100, tx: 50), "en7": C(rx: 9_000, tx: 9_000)], to: ["en0": C(rx: 130, tx: 60), "en8": C(rx: 5_000, tx: 5_000)])
         XCTAssertEqual(m.rx, 30); XCTAssertEqual(m.tx, 10)
-        let reset = NetworkReader.moved(from: ["en0": (100, 50), "en7": (9_000, 9_000)], to: ["en0": (130, 60), "en7": (5, 5)])
+        let reset = NetworkReader.moved(from: ["en0": C(rx: 100, tx: 50), "en7": C(rx: 9_000, tx: 9_000)], to: ["en0": C(rx: 130, tx: 60), "en7": C(rx: 5, tx: 5)])
         XCTAssertEqual(reset.rx, 30)
     }
 
@@ -263,10 +264,256 @@ final class CoreTests: XCTestCase {
         let top = UInt64(UInt32.max)
         XCTAssertEqual(NetworkReader.step(top - 1000, 500), 1501, "wrapped, not reset")
         XCTAssertEqual(NetworkReader.step(9000, 5), 0, "a reset")
-        XCTAssertEqual(NetworkReader.step(3_500_000_000, 100, most: 50_000_000), 0, "more than the port can carry: a reset")
+        XCTAssertEqual(NetworkReader.step(2_000_000_000, 100), 0, "with no packets counted, more than a gigabyte is a reset")
         XCTAssertEqual(NetworkReader.step(1 << 40, 5), 0)
-        let moved = NetworkReader.moved(from: ["en0": (rx: top - 10, tx: 100)], to: ["en0": (rx: 20, tx: 300)])
+        let moved = NetworkReader.moved(from: ["en0": .init(rx: top - 10, tx: 100)], to: ["en0": .init(rx: 20, tx: 300)])
         XCTAssertEqual(moved.rx, 31); XCTAssertEqual(moved.tx, 200)        // one direction wrapping does not lose the other
+    }
+
+    func testPacketsTellACounterStartingOverFromAReset() {
+        let top = UInt64(UInt32.max)
+        // 3 GB between two readings on a port that reports no speed: the packets went on, so it is traffic
+        XCTAssertEqual(NetworkReader.step(4_000_000_000, (4_000_000_000 + 3_000_000_000) & top, packets: (5_000_000, 7_100_000)), 3_000_000_000)
+        XCTAssertEqual(NetworkReader.step(top - 1000, 500, packets: (900, 902)), 1501)
+        // pulled out and put back: the packets start from nothing too
+        XCTAssertEqual(NetworkReader.step(top - 1000, 500, packets: (3_000_000, 4)), 0, "this passed for 1.5 KB of traffic before")
+        XCTAssertEqual(NetworkReader.step(9000, 5, packets: (700, 3)), 0)
+        // a reset soon after another: the packets went up, but nowhere near far enough to carry 4 GB
+        XCTAssertEqual(NetworkReader.step(9000, 5, packets: (2, 4)), 0)
+        let moved = NetworkReader.moved(from: ["en7": .init(rx: 4_000_000_000, tx: 100, rxPackets: 10, txPackets: 10)],
+                                        to: ["en7": .init(rx: 2_000_000_000, tx: 400, rxPackets: 1_600_000, txPackets: 12)])
+        XCTAssertEqual(moved.rx, 2_294_967_296); XCTAssertEqual(moved.tx, 300)
+    }
+
+    func testVPNIsFoundOverThePortThatCarriesIt() {
+        // a tunnel is the way out; the cable under it carries the bytes, though Wi-Fi is first in the Mac's order and has no router
+        let vpn = NetworkReader.under("utun4", services: [("en0", false), ("en7", true), ("utun4", true)], up: ["en0", "en7"], ports: ["en0": true, "en7": false])
+        XCTAssertEqual(vpn.port, "en7"); XCTAssertTrue(vpn.vpn)
+        // nothing says which service is routed: a cable before Wi-Fi
+        let bare = NetworkReader.under("ipsec0", services: [], up: ["en0", "en7"], ports: ["en0": true, "en7": false])
+        XCTAssertEqual(bare.port, "en7"); XCTAssertTrue(bare.vpn)
+        let wifi = NetworkReader.under("ppp0", services: [("en0", true)], up: ["en0"], ports: ["en0": true, "en7": false])
+        XCTAssertEqual(wifi.port, "en0"); XCTAssertTrue(wifi.vpn)
+        // a bridge is not a VPN, and with no port up there is none to name
+        let bridge = NetworkReader.under("bridge100", services: [("en0", true)], up: ["en0"], ports: ["en0": true])
+        XCTAssertEqual(bridge.port, "en0"); XCTAssertFalse(bridge.vpn)
+        XCTAssertNil(NetworkReader.under("utun2", services: [("utun2", true)], up: [], ports: ["en0": true]).port)
+    }
+
+    func testSameFileSentAgainWhileItsOldDescriptorStaysOpen() {
+        let t = UploadTracker(), t0 = Date()
+        var net = UInt64(0)
+        for i in 0...10 { net = UInt64(i) * 10_000_000; _ = t.update([file(Int64(i) * 10)], netSent: net, now: t0 + Double(i)) }
+        XCTAssertEqual(t.update([file(100)], netSent: net, now: t0 + 17).first?.phase, .done)
+        XCTAssertTrue(t.update([file(100)], netSent: net, now: t0 + 70).isEmpty)
+        // the app opens the file once more and sends it again; the first descriptor is still at the end
+        var ups: [Upload] = []
+        for i in 0...5 {
+            net += 10_000_000
+            ups = t.update([file(100), file(Int64(i) * 10, handle: 2)], netSent: net, now: t0 + 80 + Double(i))
+        }
+        XCTAssertEqual(ups.first?.phase, .running, "it was hidden behind the descriptor left at the end")
+        XCTAssertEqual(ups.first!.progress, 0.5, accuracy: 0.01)
+        for i in 6...10 { net += 10_000_000; ups = t.update([file(100), file(Int64(i) * 10, handle: 2)], netSent: net, now: t0 + 80 + Double(i)) }
+        XCTAssertEqual(ups.first?.progress, 1)
+        XCTAssertEqual(t.update([file(100), file(100, handle: 2)], netSent: net, now: t0 + 98).first?.phase, .done)
+        XCTAssertTrue(t.update([file(100), file(100, handle: 2)], netSent: net, now: t0 + 150).isEmpty)
+        // and a third time, on the first descriptor moved back to the start
+        for i in 0...5 { net += 10_000_000; ups = t.update([file(Int64(i) * 10), file(100, handle: 2)], netSent: net, now: t0 + 160 + Double(i)) }
+        XCTAssertEqual(ups.first!.progress, 0.5, accuracy: 0.01)
+        // the page lets go of the old descriptors just as this one gets to the end: it is the one that is left
+        for i in 6...9 { net += 10_000_000; ups = t.update([file(Int64(i) * 10), file(100, handle: 2)], netSent: net, now: t0 + 160 + Double(i)) }
+        net += 10_000_000
+        for s in [170.0, 172, 178, 185] { ups = t.update([file(100)], netSent: net, now: t0 + s) }
+        XCTAssertEqual(ups.first?.phase, .done, "not taken for an upload that broke off at 90%")
+    }
+
+    func testSeveralReadersOnOneFileAreOneUpload() {
+        // one descriptor waits near the start while another sends the file: the first is not a second upload afterwards
+        let t = UploadTracker(), t0 = Date()
+        let idle = OpenFile(path: "/Users/x/v.mp4", app: "Chrome", offset: 64_000, size: 100 * mb, handle: 1)
+        var net = UInt64(0), ups: [Upload] = []
+        for i in 0...10 { net = UInt64(i) * 10_000_000; _ = t.update([idle, file(Int64(i) * 10, handle: 2)], netSent: net, now: t0 + Double(i)) }
+        XCTAssertEqual(t.update([idle, file(100, handle: 2)], netSent: net, now: t0 + 17).first?.phase, .done)
+        for s in [18.0, 19, 25, 40] { ups = t.update([idle, file(100, handle: 2)], netSent: net, now: t0 + s) }
+        XCTAssertEqual(ups.count, 1)
+        XCTAssertEqual(ups.first?.phase, .done, "still the finished one, not a new one at 0%")
+        // and when the sender's own descriptor is closed and only the waiting one is left
+        for s in [41.0, 42, 50] { ups = t.update([idle], netSent: net, now: t0 + s) }
+        XCTAssertEqual(ups.first?.phase, .done)
+        XCTAssertTrue(t.update([idle], netSent: net, now: t0 + 90).isEmpty)
+        // the waiting one moved back and read through: the file is being sent again
+        for i in 0...5 { net += 10_000_000; ups = t.update([OpenFile(path: "/Users/x/v.mp4", app: "Chrome", offset: Int64(i) * 10 * mb, size: 100 * mb, handle: 1)], netSent: net, now: t0 + 100 + Double(i)) }
+        XCTAssertEqual(ups.first?.phase, .running)
+    }
+
+    func testUploadThatBreaksOffBesideAnOldDescriptorStaysOnScreen() {
+        let t = UploadTracker(), t0 = Date()
+        var net = UInt64(0), ups: [Upload] = []
+        for i in 0...10 { net = UInt64(i) * 10_000_000; _ = t.update([file(Int64(i) * 10, handle: 1)], netSent: net, now: t0 + Double(i)) }
+        _ = t.update([file(100, handle: 1)], netSent: net, now: t0 + 17)
+        _ = t.update([file(100, handle: 1)], netSent: net, now: t0 + 70)
+        // sent again on a new descriptor, and given up half way; the old one is still open at the end
+        for i in 0...5 { net += 10_000_000; _ = t.update([file(100, handle: 1), file(Int64(i) * 10, handle: 2)], netSent: net, now: t0 + 80 + Double(i)) }
+        for s in [86.0, 90, 93, 94, 100] { ups = t.update([file(100, handle: 1)], netSent: net, now: t0 + s) }
+        XCTAssertEqual(ups.first?.phase, .stopped, "said once, and left on screen for a while")
+    }
+
+    func testHiddenUploadBesideOneFoundHalfWayAndFilesPassingThrough() {
+        // Q opens while Chrome is 2 GB into a file; MEGA then sends one whose position is hidden, at 1 MB/s of the 5
+        let t = UploadTracker(), t0 = Date()
+        var ups: [Upload] = []
+        for i in 0...200 {
+            var files = [OpenFile(path: "/Users/x/c.mov", app: "Chrome", offset: 2_000_000_000 + Int64(i) * 4_000_000, size: 4_000_000_000)]
+            if i >= 10 { files.append(OpenFile(path: "/Users/x/a.mov", app: "MEGA", offset: 0, size: 200_000_000, dedicated: true)) }
+            ups = t.update(files, netSent: UInt64(i) * 4_000_000 + UInt64(max(0, i - 10)) * 1_000_000, now: t0 + Double(i))
+        }
+        XCTAssertEqual(ups.first { $0.path.hasSuffix("a.mov") }?.progress ?? 0, 0.95, accuracy: 0.06, "not held back by the 2 GB read before Q looked")
+        // a copy by rsync passes a new file every look, each seen once: they take nothing from the upload
+        let r = UploadTracker()
+        for i in 0...60 {
+            ups = r.update([OpenFile(path: "/Users/x/a.mov", app: "MEGA", offset: 0, size: 1_000_000_000, dedicated: true),
+                            OpenFile(path: "/Users/x/copy/\(i).mov", app: "rsync", offset: 1_000_000, size: 30_000_000, dedicated: true)],
+                           netSent: UInt64(i) * 5_000_000, now: t0 + Double(i))
+        }
+        XCTAssertEqual(ups.first { $0.path.hasSuffix("a.mov") }!.progress, 0.3, accuracy: 0.02)
+    }
+
+    func testFileAlreadyAtItsEndWhenQOpensIsFollowedWhenSentAgain() {
+        // Q starts while the browser still holds a file it sent earlier
+        let t = UploadTracker(), t0 = Date()
+        for i in 0...3 { XCTAssertTrue(t.update([file(100, handle: 7)], netSent: 0, now: t0 + Double(i)).isEmpty) }
+        var ups: [Upload] = [], net = UInt64(0)
+        for i in 0...5 { net += 10_000_000; ups = t.update([file(100, handle: 7), file(Int64(i) * 10, handle: 8)], netSent: net, now: t0 + 10 + Double(i)) }
+        XCTAssertEqual(ups.first?.phase, .running)
+        XCTAssertEqual(ups.first!.progress, 0.5, accuracy: 0.01)
+    }
+
+    func testHiddenUploadThatClosesItsFileBetweenChunksGetsToTheEnd() {
+        func hidden(_ name: String = "a.mov") -> OpenFile { OpenFile(path: "/Users/x/\(name)", app: "MEGA", offset: 0, size: 200_000_000, dedicated: true) }
+        let t = UploadTracker(), t0 = Date()
+        var ups: [Upload] = []
+        // 5 MB/s, the file open at every other look
+        for i in 0...40 { ups = t.update(i % 2 == 0 ? [hidden()] : [], netSent: UInt64(i) * 5_000_000, now: t0 + Double(i)) }
+        XCTAssertEqual(ups.first!.progress, 0.99, accuracy: 0.011, "what left the Mac while the file was closed is its own too")
+        for s in [41.0, 44, 48] { ups = t.update([], netSent: 200_000_000, now: t0 + s) }
+        XCTAssertEqual(ups.first?.phase, .done)
+    }
+
+    func testHiddenUploadsEndAsUploadedWhateverTheirShareWas() {
+        func hidden(_ name: String) -> OpenFile { OpenFile(path: "/Users/x/\(name)", app: "MEGA", offset: 0, size: 200_000_000, dedicated: true) }
+        // a.mov really goes at 3 MB/s and b.mov at 1: a is over after 67 s with half of the 268 MB put down to it
+        let t = UploadTracker(), t0 = Date()
+        var ups: [Upload] = []
+        for i in 0...67 { ups = t.update([hidden("a.mov"), hidden("b.mov")], netSent: UInt64(i) * 4_000_000, now: t0 + Double(i)) }
+        XCTAssertEqual(ups.first { $0.path.hasSuffix("a.mov") }!.progress, 0.67, accuracy: 0.02)
+        for i in 68...76 { ups = t.update([hidden("b.mov")], netSent: 268_000_000 + UInt64(i - 67) * 1_000_000, now: t0 + Double(i)) }
+        XCTAssertEqual(ups.first { $0.path.hasSuffix("a.mov") }?.phase, .done, "its share fell short, the Mac's total did not")
+        XCTAssertEqual(ups.first { $0.path.hasSuffix("b.mov") }?.phase, .running)
+        // on a slow line two files are still seen to be uploads: 150 KB/s leaves the Mac, though each has only half of it
+        let slow = UploadTracker()
+        for i in 0...30 { ups = slow.update([hidden("a.mov"), hidden("b.mov")], netSent: UInt64(i) * 150_000, now: t0 + Double(i)) }
+        XCTAssertEqual(ups.count, 2)
+        XCTAssertTrue(ups.allSatisfy(\.estimated))
+    }
+
+    func testHiddenUploadBesideOneThatReadsAheadInChunks() {
+        // 5 MB/s leave the Mac: 4 for a file that is read 40 MB at a time, 1 for a file whose position is hidden
+        let t = UploadTracker(), t0 = Date()
+        var ups: [Upload] = []
+        for i in 0...60 {
+            let read = min(Int64(400_000_000), Int64(i / 10 + 1) * 40_000_000)
+            ups = t.update([OpenFile(path: "/Users/x/a.mov", app: "MEGA", offset: 0, size: 200_000_000, dedicated: true),
+                            OpenFile(path: "/Users/x/c.mov", app: "Chrome", offset: read, size: 400_000_000)], netSent: UInt64(i) * 5_000_000, now: t0 + Double(i))
+        }
+        let a = ups.first { $0.path.hasSuffix("a.mov") }
+        XCTAssertEqual(a!.progress, 0.3, accuracy: 0.12, "about 60 of its 200 MB, not the 300 the Mac sent")
+    }
+
+    func testTwoHiddenUploadsShareWhatTheMacSends() {
+        func hidden(_ name: String) -> OpenFile { OpenFile(path: "/Users/x/\(name)", app: "MEGA", offset: 0, size: 200_000_000, dedicated: true) }
+        let t = UploadTracker(), t0 = Date()
+        var ups: [Upload] = []
+        for i in 0...20 { ups = t.update([hidden("a.mov"), hidden("b.mov")], netSent: UInt64(i) * 5_000_000, now: t0 + Double(i)) }
+        XCTAssertEqual(ups.count, 2)
+        // 100 MB left the Mac: 50 MB each, where each was given all 100 before
+        for u in ups { XCTAssertTrue(u.estimated); XCTAssertEqual(u.progress, 0.25, accuracy: 0.01) }
+        // beside an upload that shows its position, a hidden one gets only what that one does not account for
+        let m = UploadTracker()
+        for i in 0...20 {
+            ups = m.update([hidden("a.mov"), OpenFile(path: "/Users/x/c.mov", app: "Chrome", offset: Int64(i) * 4_000_000, size: 200_000_000)],
+                           netSent: UInt64(i) * 5_000_000, now: t0 + Double(i))
+        }
+        let a = ups.first { $0.path.hasSuffix("a.mov") }, c = ups.first { $0.path.hasSuffix("c.mov") }
+        XCTAssertEqual(c!.progress, 0.4, accuracy: 0.01)
+        XCTAssertEqual(a!.progress, 0.1, accuracy: 0.03, "1 MB/s of the 5 is its own")
+    }
+
+    func testHisOwnDialogWhileClaudeWorksIsNotClaudeWaiting() throws {
+        let fm = FileManager.default, root = fm.temporaryDirectory.appendingPathComponent("q \(UUID())")
+        let dir = root.appendingPathComponent("sessions"), project = root.appendingPathComponent("projects/p")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: project, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let me = getpid(), started = Int(ns_pid_start(me)) * 1000
+        func write(_ more: String) throws {
+            try #"{"pid":\#(me),"sessionId":"a","startedAt":\#(started),"cwd":"/tmp/work","name":"Mine",\#(more)}"#.write(to: dir.appendingPathComponent("a.json"), atomically: true, encoding: .utf8)
+        }
+        let file = project.appendingPathComponent("a.jsonl")
+        func transcript(_ lines: [String], age: TimeInterval) throws {
+            try lines.joined(separator: "\n").write(to: file, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.modificationDate: Date() - age], ofItemAtPath: file.path)
+        }
+        let asked = #"{"type":"user","message":{"content":[{"type":"text","text":"build it"}]}}"#
+        let call = #"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"make"}}]}}"#
+        let result = #"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1"}]}}"#
+        let reader = ClaudeReader(root: root)
+        func state() -> ClaudeSession.State? { reader.read(full: false).first?.state }
+
+        try transcript([asked, call], age: 300)
+        try write(#""status":"busy""#)
+        XCTAssertEqual(state(), .working)
+        // he opens /model while a long command runs: Claude is not asking for anything
+        try write(#""status":"waiting","waitingFor":"dialog open""#)
+        XCTAssertEqual(state(), .working)
+        XCTAssertEqual(state(), .working)
+        // the command ends and Claude goes on behind the dialog: the transcript is being written
+        try transcript([asked, call, result], age: 2)
+        XCTAssertEqual(state(), .working)
+        // nothing has moved for minutes and no call is running: this is Claude Code itself asking (a paused session)
+        try transcript([asked, call, result], age: 400)
+        XCTAssertEqual(state(), .waiting)
+        // he answers, and it works on with the dialog's words still in the file for a moment
+        try transcript([asked, call, result, call.replacingOccurrences(of: "t1", with: "t2")], age: 1)
+        XCTAssertEqual(state(), .working)
+        // a newer Claude Code says what it needs: no guessing
+        try write(#""status":"waiting","waitingFor":"dialog open","needs":"choose: retry on fallback model or edit prompt""#)
+        XCTAssertEqual(state(), .waiting)
+        // a real question never says "dialog open"
+        try write(#""status":"busy""#); _ = state()
+        try write(#""status":"waiting","waitingFor":"permission prompt""#)
+        XCTAssertEqual(state(), .waiting)
+        // and his own dialog over that question does not hide it
+        try write(#""status":"waiting","waitingFor":"dialog open""#)
+        XCTAssertEqual(state(), .waiting)
+        // Claude's answer is complete while his dialog is still open: the turn is over, and nobody is asked anything
+        let answer = #"{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"done"}]}}"#
+        try write(#""status":"busy""#)
+        XCTAssertEqual(state(), .working)
+        try transcript([asked, call, result, answer], age: 1)
+        try write(#""status":"waiting","waitingFor":"dialog open""#)
+        XCTAssertEqual(state(), .idle)
+        try transcript([asked, call, result, answer], age: 200)
+        XCTAssertEqual(state(), .idle)
+        // a line Claude Code adds after the answer (a hook that sends it on): the turn is not over
+        try write(#""status":"busy""#); _ = state()
+        let hook = #"{"type":"user","isMeta":true,"message":{"content":"Stop hook feedback: go on"}}"#
+        try transcript([asked, call, result, answer, hook], age: 1)
+        try write(#""status":"waiting","waitingFor":"dialog open""#)
+        XCTAssertEqual(state(), .working)
+        // Q opens on a session with his dialog up and a transcript written a moment ago: idle, as nothing is running
+        try transcript([asked, call, result], age: 2)
+        XCTAssertEqual(ClaudeReader(root: root).read(full: false).first?.state, .idle)
     }
 
     func testClaudeStates() {
@@ -422,20 +669,24 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(reader.read(full: false).first?.name, "fix the scroll")
         XCTAssertEqual(reader.read(full: false).first?.action.en, "")
 
-        // a dialog found open at the first look: his own unless a call of Claude's is waiting for an answer
+        // a dialog found open at the first look is his own: the session is idle behind it, or at work if a call of Claude's is running
         try transcript("b", [asked, prompt])
+        try fm.setAttributes([.modificationDate: Date() - 300], ofItemAtPath: project.appendingPathComponent("b.jsonl").path)
         try transcript("c", [asked, prompt, call])
+        try fm.setAttributes([.modificationDate: Date() - 300], ofItemAtPath: project.appendingPathComponent("c.jsonl").path)
         try write("b", #""status":"waiting","waitingFor":"dialog open""#)
         try write("c", #""status":"waiting","waitingFor":"dialog open""#)
         let fresh = Dictionary(uniqueKeysWithValues: ClaudeReader(root: root).read(full: false).map { ($0.id, $0.state) })
         XCTAssertEqual(fresh["b"], .idle)
-        XCTAssertEqual(fresh["c"], .waiting)
+        XCTAssertEqual(fresh["c"], .working)
     }
 
     func testAFastPortMayCarryMoreThanAGigabyteBetweenReadings() {
-        // 10 Gbit/s for 2 s: 1.4 GB across the point where the counter starts over is traffic, not a reset
-        let most = UInt64(10_000_000_000 / 8 * 2 * 1.5) + 4_000_000
-        XCTAssertEqual(NetworkReader.step(4_000_000_000, 4_000_000_000 &+ 1_400_000_000 & 0xFFFF_FFFF, most: most), 1_400_000_000)
+        // 10 Gbit/s for 2 s: 1.4 GB across the point where the counter starts over is traffic, not a reset, and the
+        // million packets that carried it say so
+        let new = UInt64(4_000_000_000 + 1_400_000_000) & 0xFFFF_FFFF
+        XCTAssertEqual(NetworkReader.step(4_000_000_000, new, packets: (1_000_000, 2_000_000)), 1_400_000_000)
+        XCTAssertEqual(NetworkReader.step(4_000_000_000, new, packets: (1_000_000, 1_000_100)), 0, "a hundred packets could not have")
     }
 
     // MARK: Disk, battery

@@ -37,7 +37,10 @@ struct NotchView: View {
                     Panel(model: model, close: toggle)
                         .padding(.horizontal, 12)
                         .frame(width: NotchController.openSize.width - 8)
-                        .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .top)))
+                        .background(GeometryReader { g in Color.clear.preference(key: PanelHeight.self, value: g.size.height) })
+                        // with the scale below, which goes between 1 and `fit` as it opens and shuts: a panel drawn
+                        // smaller comes and goes at its own size, a little smaller still
+                        .transition(.opacity.combined(with: .scale(scale: 0.92 * model.fit, anchor: .top)))
                 } else {
                     VStack(spacing: 0) {
                         Closed(model: model)
@@ -55,6 +58,9 @@ struct NotchView: View {
             }
             .background(Color.black)
             .clipShape(NotchShape(top: open ? 12 : 5, bottom: open ? 26 : model.notice != nil ? 20 : 11))
+            // taller than the screen: all of it drawn smaller, from the notch down
+            .scaleEffect(open ? model.fit : 1, anchor: .top)
+            .onPreferenceChange(PanelHeight.self) { h in DispatchQueue.main.async { if h > 0 { model.fit(height: h) } } }
             .onHover { model.hovering = $0 }
             Spacer(minLength: 0)
         }
@@ -62,9 +68,16 @@ struct NotchView: View {
         .animation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.38, dampingFraction: 0.82), value: open)
         .animation(.easeOut(duration: 0.18), value: model.hovering)
         .animation(.easeOut(duration: 0.25), value: model.earWidth)
+        .animation(.easeOut(duration: 0.2), value: model.fit)
         .animation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.36, dampingFraction: 0.86), value: model.compact)
         .animation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.38, dampingFraction: 0.82), value: model.notice?.id)
     }
+}
+
+/// The open panel's height as laid out.
+struct PanelHeight: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
 // MARK: - Closed
@@ -282,7 +295,7 @@ struct Panel: View {
     private var header: some View {
         HStack(spacing: 0) {
             NetworkLabel(net: model.network).frame(maxWidth: .infinity, alignment: .leading)
-            Color.clear.frame(width: model.notch.width)
+            Color.clear.frame(width: model.notch.width / model.fit)
                 .contentShape(Rectangle())
                 .onTapGesture(perform: close)
             let away = model.settings || model.changelog
@@ -298,7 +311,7 @@ struct Panel: View {
             .accessibilityLabel(tr("Settings", "الإعدادات"))
             .frame(maxWidth: .infinity, alignment: .trailing)
         }
-        .frame(height: model.notch.height)
+        .frame(height: model.notch.height / model.fit)
     }
 }
 

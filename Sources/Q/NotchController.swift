@@ -18,6 +18,8 @@ final class NotchController {
     static let openSize = CGSize(width: 780, height: 960)
     static let noticeSize = CGSize(width: 340, height: 50)
     static let ear: CGFloat = 60
+    /// A test's own, smaller screen.
+    static let roomLimit = ProcessInfo.processInfo.environment["Q_ROOM"].flatMap(Double.init).map { CGFloat($0) }
 
     let model: Model
     let panel: NotchPanel
@@ -70,7 +72,9 @@ final class NotchController {
         }
         if model.notch != notch { model.notch = notch }
         // The window is only as big as what it shows, so the menu bar beside the notch stays clickable.
-        var size = CGSize(width: Self.openSize.width, height: min(Self.openSize.height, f.height - 40))
+        let room = min(Self.openSize.height, f.height - 40, Self.roomLimit ?? .infinity)
+        if model.room != room { model.room = room }
+        var size = CGSize(width: Self.openSize.width, height: room)
         if !model.expanded {
             size = CGSize(width: model.notch.width + model.earWidth * 2 + 12, height: model.notch.height + 6)
             if model.notice != nil { size.width = max(size.width, Self.noticeSize.width + 24); size.height += Self.noticeSize.height }
@@ -134,12 +138,26 @@ final class NotchController {
     }
 
     /// A real mouse-down and mouse-up in the middle of the notch, through the window's own event path.
-    func clickNotch() {
-        let at = NSPoint(x: panel.frame.width / 2, y: panel.frame.height - model.notch.height / 2)
+    func clickNotch() { click(at: NSPoint(x: panel.frame.width / 2, y: panel.frame.height - model.notch.height / 2)) }
+
+    /// `at` is in the window, from its bottom left; `fromTop`, as a picture of it is measured.
+    func click(fromTop p: NSPoint) { click(at: NSPoint(x: p.x, y: panel.frame.height - p.y)) }
+    func click(at: NSPoint) {
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
             if let e = NSEvent.mouseEvent(with: type, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                                           windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) { panel.sendEvent(e) }
         }
+    }
+
+    /// A scroll made the way the system makes one, sent through the app's own queue to the monitor above.
+    /// `natural` is the setting in System Settings that turns the direction round.
+    func wheel(_ dy: Int32, trackpad: Bool, natural: Bool) {
+        guard let c = CGEvent(scrollWheelEvent2Source: nil, units: trackpad ? .pixel : .line, wheelCount: 1, wheel1: dy, wheel2: 0, wheel3: 0) else { return }
+        if natural, let f = CGEventField(rawValue: 137) { c.setIntegerValueField(f, value: 1) }
+        // the window an event belongs to is field 51 of it; the system fills it in for a real one
+        if let f = CGEventField(rawValue: 51) { c.setIntegerValueField(f, value: Int64(panel.windowNumber)) }
+        c.timestamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        if let e = NSEvent(cgEvent: c) { NSApp.postEvent(e, atStart: false) }
     }
 
     func snapshot(to url: URL) {

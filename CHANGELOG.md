@@ -2,6 +2,16 @@
 
 What changed in each version of Q. Q shows the latest of it in Settings, under **What's new**. [بالعربي](CHANGELOG.ar.md)
 
+## 1.3.1 — 2026-12-29
+
+### Fixed
+- On a small screen the whole panel could run past the bottom edge; it now shrinks to fit
+- The pin shows on the cards of the short panel too
+- The same file uploaded twice in a row: the second upload could go unseen
+- Two files uploading at once without the program saying how far they are: each was given everything the Mac sent, and now they share it
+- Claude: a dialog you open yourself, like /model, while Claude is working no longer counts as "waiting for you"
+- Network speed could fall to zero for a moment on a very fast connection
+
 ## 1.3 — 2026-12-28
 
 ### New

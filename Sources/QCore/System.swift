@@ -139,7 +139,7 @@ public struct NetworkSample: Equatable, Sendable {
 }
 
 public final class NetworkReader {
-    private var last: (at: Date, ports: [String: (rx: UInt64, tx: UInt64)])?
+    private var last: (at: Date, ports: [String: Counters])?
     /// Physical bytes sent since launch: what the upload tracker checks a file's progress against.
     public private(set) var sent: UInt64 = 0
     /// Tests upload to a local server, so loopback has to count there.
@@ -178,15 +178,11 @@ public final class NetworkReader {
             link = (now, s)
         }
 
-        let counted = counters.filter { ports[$0.key] != nil || (countLoopback && $0.key == "lo0") }.mapValues { (rx: $0.rx, tx: $0.tx) }
+        let counted = counters.filter { ports[$0.key] != nil || (countLoopback && $0.key == "lo0") }
+            .mapValues { Counters(rx: $0.rx, tx: $0.tx, rxPackets: $0.rx_packets, txPackets: $0.tx_packets) }
         if let l = last {
             let dt = max(now.timeIntervalSince(l.at), 0.1)
-            // no port carries more than its own speed: beyond that a fall is a reset, not a counter starting over.
-            // After a sleep the time between readings is long, and any fall would pass for one: a few seconds at most.
-            let moved = Self.moved(from: l.ports, to: counted) { port in
-                let baud = counters[port]?.baud ?? 0
-                return baud > 0 ? UInt64(Double(baud) / 8 * min(dt, 5) * 1.5) + 4_000_000 : 1 << 30
-            }
+            let moved = Self.moved(from: l.ports, to: counted)
             s.down = Double(moved.rx) / dt
             s.up = Double(moved.tx) / dt
             sent += moved.tx
@@ -201,17 +197,15 @@ public final class NetworkReader {
         let global = store.flatMap { SCDynamicStoreCopyValue($0, "State:/Network/Global/IPv4" as CFString) } as? [String: Any]
         var primary = global?["PrimaryInterface"] as? String
         if let p = primary, ports[p] == nil {
-            s.vpn = ["utun", "ipsec", "ppp"].contains { p.hasPrefix($0) }      // a bridge or a VLAN is not one
-            // the port under it: the first service, in the Mac's own order, that has a way out
+            // the services in the Mac's own order, each with its interface and whether it has a way out
             let order = (store.flatMap { SCDynamicStoreCopyValue($0, "Setup:/Network/Global/IPv4" as CFString) } as? [String: Any])?["ServiceOrder"] as? [String] ?? []
-            let routed = order.compactMap { id -> String? in
+            let services = order.compactMap { id -> (interface: String, routed: Bool)? in
                 let v = store.flatMap { SCDynamicStoreCopyValue($0, "State:/Network/Service/\(id)/IPv4" as CFString) } as? [String: Any]
-                guard v?["Router"] != nil, let name = v?["InterfaceName"] as? String, ports[name] != nil else { return nil }
-                return name
+                return (v?["InterfaceName"] as? String).map { ($0, v?["Router"] != nil) }
             }
             let keys = store.flatMap { SCDynamicStoreCopyKeyList($0, "State:/Network/Interface/en[0-9]+/IPv4" as CFString) } as? [String] ?? []
-            let up = keys.compactMap { $0.split(separator: "/").dropLast().last.map(String.init) }.filter { ports[$0] != nil }
-            primary = routed.first ?? up.first { ports[$0]?.wifi == false } ?? up.first
+            let up = keys.compactMap { $0.split(separator: "/").dropLast().last.map(String.init) }
+            (primary, s.vpn) = Self.under(p, services: services, up: up, ports: ports.mapValues(\.wifi))
         }
         if let p = primary, let port = ports[p] {
             s.link = port.wifi ? .wifi : .cable
@@ -230,23 +224,42 @@ public final class NetworkReader {
 }
 
 extension NetworkReader {
+    /// The traffic's way out is not one of the Mac's ports (a VPN's tunnel, a bridge, a VLAN): the port that carries
+    /// it underneath, and whether it is a VPN. `services` are in the Mac's own order, `up` the ports with an address,
+    /// `ports` says of each whether it is Wi-Fi.
+    static func under(_ primary: String, services: [(interface: String, routed: Bool)], up: [String], ports: [String: Bool]) -> (port: String?, vpn: Bool) {
+        let vpn = ["utun", "ipsec", "ppp"].contains { primary.hasPrefix($0) }      // a bridge or a VLAN is not one
+        // the first service that has a way out; failing that a cable before Wi-Fi
+        let routed = services.first { $0.routed && ports[$0.interface] != nil }?.interface
+        let live = up.filter { ports[$0] != nil }
+        return (routed ?? live.first { ports[$0] == false } ?? live.first, vpn)
+    }
+
+    /// One port's counters. The packet counts are nought where they are not known.
+    struct Counters: Equatable {
+        var rx: UInt64, tx: UInt64, rxPackets: UInt64 = 0, txPackets: UInt64 = 0
+    }
+
     /// Port by port: an adapter that was plugged in, pulled out or reset must not hide or invent traffic of the others.
-    static func moved(from old: [String: (rx: UInt64, tx: UInt64)], to new: [String: (rx: UInt64, tx: UInt64)],
-                      most: (String) -> UInt64 = { _ in 1 << 30 }) -> (rx: UInt64, tx: UInt64) {
+    static func moved(from old: [String: Counters], to new: [String: Counters]) -> (rx: UInt64, tx: UInt64) {
         new.reduce(into: (rx: UInt64(0), tx: UInt64(0))) { sum, port in
             guard let o = old[port.key] else { return }
-            let top = most(port.key)
-            sum.rx += step(o.rx, port.value.rx, most: top); sum.tx += step(o.tx, port.value.tx, most: top)
+            let n = port.value
+            sum.rx += step(o.rx, n.rx, packets: (o.rxPackets, n.rxPackets)); sum.tx += step(o.tx, n.tx, packets: (o.txPackets, n.txPackets))
         }
     }
 
-    /// Each direction by itself. macOS starts a counter over every 4 GB, which is not a reset: only a fall that the
-    /// wrap does not explain counts as nothing.
-    static func step(_ old: UInt64, _ new: UInt64, most: UInt64 = 1 << 30) -> UInt64 {
+    /// Each direction by itself. macOS starts a byte counter over every 4 GB, which is not a reset, and the packets
+    /// tell the two apart at any speed: a counter that only started over leaves them counting on, far enough to have
+    /// carried those bytes, while an adapter that was reset starts them from nothing too. Without packet counts, a
+    /// fall is a counter starting over only when it explains no more than a gigabyte.
+    static func step(_ old: UInt64, _ new: UInt64, packets: (old: UInt64, new: UInt64) = (0, 0)) -> UInt64 {
         if new >= old { return new - old }
         guard old <= UInt64(UInt32.max) else { return 0 }
         let wrapped = new + (1 << 32) - old
-        return wrapped <= most ? wrapped : 0
+        guard packets.old > 0 || packets.new > 0 else { return wrapped <= 1 << 30 ? wrapped : 0 }
+        // no packet holds more than 64 KB, also where the adapter splits them up itself
+        return packets.new > packets.old && packets.new - packets.old >= (wrapped + 65_535) / 65_536 ? wrapped : 0
     }
 }
 
